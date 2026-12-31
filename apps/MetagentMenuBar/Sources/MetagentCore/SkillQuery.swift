@@ -450,7 +450,7 @@ public extension MetagentCore {
             options: options,
             scope: scan.scope,
             projects: scan.report.projects,
-            usage: loadSkillUsageSnapshot() ?? .empty,
+            usage: readSkillUsageSnapshot(),
             warnings: scan.report.warnings,
             now: now
         )
@@ -482,7 +482,7 @@ public extension MetagentCore {
             readInventory: { root, directory in
                 try skillDetailInventory(root: root, directory: directory)
             },
-            loadUsage: { loadSkillUsageSnapshot() ?? .empty }
+            loadUsage: { try readSkillUsageSnapshot() }
         )
     }
 }
@@ -494,7 +494,7 @@ extension MetagentCore {
         maxBodyCharacters: Int = 20_000,
         now: Date = Date(),
         readInventory: (URL, URL) throws -> SkillScanReport,
-        loadUsage: () -> SkillUsageSnapshot
+        loadUsage: () throws -> SkillUsageSnapshot
     ) throws -> SkillDetail {
         let directory = try resolveSkillDirectory(path)
         let document = try loadSkillDocument(at: directory.path)
@@ -514,7 +514,7 @@ extension MetagentCore {
             }
         }
 
-        let usageSnapshot = loadUsage()
+        let usageSnapshot = try loadUsage()
         let index = SkillUsageIndex(snapshot: usageSnapshot)
         let summary = match.flatMap { index.summary(for: $0) }
             ?? index.summary(forCanonicalPath: directory.path)

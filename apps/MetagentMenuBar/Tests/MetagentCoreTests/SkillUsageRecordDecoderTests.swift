@@ -3,6 +3,87 @@ import XCTest
 @testable import MetagentCore
 
 final class SkillUsageRecordDecoderTests: XCTestCase {
+    func testClaudeDiscoveryExcludesEvaluationAndToolOutputFiles() {
+        func accepts(_ suffix: String) -> Bool {
+            SkillUsageRecordDecoder.isClaudeSession("/projects/app/" + suffix, root: "/projects")
+        }
+        XCTAssertTrue(accepts("session.jsonl"))
+        XCTAssertTrue(SkillUsageRecordDecoder.isClaudeSession(
+            "/private/var/temp/projects/app/session.jsonl", root: "/var/temp/projects"
+        ))
+        XCTAssertTrue(accepts("session/subagents/agent-example.jsonl"))
+        XCTAssertTrue(accepts("session/subagents/workflows/run/agent-example.jsonl"))
+        XCTAssertFalse(accepts("session/evals/run/data.jsonl"))
+        XCTAssertFalse(accepts("session/tool-results/session.jsonl"))
+        XCTAssertFalse(accepts("session/evals/subagents/session.jsonl"))
+    }
+
+    func testClaudeNeedsMatchingSuccessfulResultAndIgnoresMentions() throws {
+        let root = try makeTemporaryRoot(prefix: "claude-usage").resolvingSymlinksInPath()
+        try writeSkillFixture(at: root.appendingPathComponent(".agents/skills/demo"))
+        try FileManager.default.createSymbolicLink(
+            at: root.appendingPathComponent(".claude"), withDestinationURL: root.appendingPathComponent(".agents")
+        )
+        var state = UsageSourceState()
+        var cache: [String: ParsedSkillIdentity] = [:]
+        var events: [ParsedUsageEvent] = []
+        func parse(_ role: String, _ blocks: [[String: Any]]) throws {
+            let data = try JSONSerialization.data(withJSONObject: [
+                "sessionId": "example", "timestamp": "2026-12-01T00:00:00Z",
+                "type": role, "cwd": root.path, "message": ["content": blocks]
+            ])
+            SkillUsageRecordDecoder().parseClaudeLine(
+                data, sourcePath: "example.jsonl", state: &state, localRoot: root.path,
+                identityCache: &cache, events: &events
+            )
+        }
+        let path = ".agents/skills/demo/SKILL.md"
+        try parse("assistant", [
+            ["type": "text", "text": "cat " + path],
+            ["type": "tool_use", "name": "Skill", "id": "direct", "input": ["skill": "demo"]],
+            ["type": "tool_use", "name": "Skill", "id": "unknown", "input": ["skill": "../demo"]],
+            ["type": "tool_use", "name": "Read", "id": "failed", "input": ["file_path": path]],
+            ["type": "tool_use", "name": "Bash", "id": "skipped", "input": ["command": "false && cat " + path + "; true"]],
+            ["type": "tool_use", "name": "Bash", "id": "bash", "input": ["command": "cat " + path]]
+        ])
+        XCTAssertTrue(events.isEmpty)
+        XCTAssertEqual(state.pendingEvents.count, 4)
+        try parse("user", [
+            ["type": "tool_result", "tool_use_id": "direct"],
+            ["type": "tool_result", "tool_use_id": "direct"],
+            ["type": "tool_result", "tool_use_id": "unknown"],
+            ["type": "tool_result", "tool_use_id": "failed", "is_error": true],
+            ["type": "tool_result", "tool_use_id": "skipped", "content": ""],
+            ["type": "tool_result", "tool_use_id": "bash", "content": "name: demo"]
+        ])
+        XCTAssertEqual(events.map(\.callID), ["direct", "bash"])
+        XCTAssertEqual(events.map(\.claudeTool), ["Skill", "Bash"])
+        let nested = root.appendingPathComponent("nested project")
+        try writeSkillFixture(at: nested.appendingPathComponent(".agents/skills/demo"))
+        try parse("assistant", [
+            ["type": "tool_use", "name": "Bash", "id": "nested", "input": ["command": "cd 'nested project' && cat " + path]]
+        ])
+        try parse("user", [
+            ["type": "tool_result", "tool_use_id": "nested", "content": "name: demo"]
+        ])
+        XCTAssertEqual(events.last?.cwd, nested.path)
+        XCTAssertEqual(events.last?.skill.canonicalPath, nested.appendingPathComponent(".agents/skills/demo").path)
+        try writeSkillFixture(at: root.appendingPathComponent(".agents/skills/other"), name: "demo")
+        try parse("assistant", [
+            ["type": "tool_use", "name": "Bash", "id": "pair",
+             "input": ["command": "cat " + path + " .agents/skills/other/SKILL.md"]]
+        ])
+        try parse("user", [
+            ["type": "tool_result", "tool_use_id": "pair", "content": "name: demo\nname: demo"]
+        ])
+        let pair = events.filter { $0.callID == "pair" }
+        XCTAssertEqual(pair.count, 2)
+        XCTAssertEqual(Set(pair.map(\.skill.id)).count, 1)
+        XCTAssertEqual(Set(pair.map(\.id)).count, 2)
+        XCTAssertEqual(state.coverageStartedAt, "2026-12-01T00:00:00Z")
+        XCTAssertTrue(state.pendingEvents.isEmpty)
+    }
+
     func testPendingReadSurvivesDecoderInstancesWithoutAdvancingCursor() throws {
         let root = try makeTemporaryRoot(prefix: "metagent-record-decoder")
         try writeSkillFixture(at: root.appendingPathComponent(".agents/skills/demo"))

@@ -16,6 +16,62 @@ final class SkillUsageTests: XCTestCase {
         super.tearDown()
     }
 
+    func testArchiveReadsOnlyCompleteStreamsAndLeavesSourceIntact() throws {
+        let candidates = ["/opt/homebrew/bin/zstd", "/usr/local/bin/zstd", "/usr/bin/zstd"]
+        guard let zstd = candidates.first(where: FileManager.default.isExecutableFile(atPath:)) else {
+            throw XCTSkip("Optional zstd is unavailable")
+        }
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let path = fixture.root.appendingPathComponent("rollout-example.jsonl")
+        let original = Data("example\n".utf8)
+        try original.write(to: path)
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: zstd)
+        process.arguments = ["-q", "--", path.path]
+        try process.run()
+        process.waitUntilExit()
+        XCTAssertEqual(process.terminationStatus, 0)
+        let compressed = path.appendingPathExtension("zst")
+        let source = try Data(contentsOf: compressed)
+        let file = try UsageArchive.open(path: compressed.path)
+        defer { fclose(file) }
+        rewind(file)
+        var bytes = [UInt8](repeating: 0, count: original.count)
+        XCTAssertEqual(fread(&bytes, 1, original.count, file), original.count)
+        XCTAssertEqual(Data(bytes), original)
+        XCTAssertEqual(try Data(contentsOf: compressed), source)
+        let nested = fixture.sessions.appendingPathComponent("2026/12/01")
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+        let good = nested.appendingPathComponent("rollout-first.jsonl.zst")
+        try source.write(to: good)
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1)], ofItemAtPath: good.path)
+        let bad = nested.appendingPathComponent("rollout-later.jsonl.zst")
+        try Data(source.dropLast()).write(to: bad)
+        var options = fixture.options
+        options.includeCompressedArchives = true
+        options.maxFiles = 1
+        let first = try MetagentCore.refreshSkillUsage(options: options)
+        XCTAssertEqual(first.snapshot.totalFiles, 2)
+        XCTAssertEqual(first.snapshot.completedFiles, 1)
+        XCTAssertEqual(first.warnings.count, 1)
+        XCTAssertEqual(try MetagentCore.refreshSkillUsage(options: options).filesRead, 0)
+        try (source + source).write(to: good)
+        XCTAssertEqual(try MetagentCore.refreshSkillUsage(options: options).filesRead, 1)
+        try Data(source.dropLast()).write(to: compressed)
+        XCTAssertThrowsError(try UsageArchive.open(path: compressed.path))
+    }
+
+    func testReportingDistinguishesMissingAndBrokenIndexesWithoutCreatingOne() throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let path = fixture.database.path
+        XCTAssertEqual(try MetagentCore.readSkillUsageSnapshot(databasePath: path), .empty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: path))
+        try Data("invalid sqlite".utf8).write(to: fixture.database)
+        XCTAssertThrowsError(try MetagentCore.readSkillUsageSnapshot(databasePath: path))
+    }
+
     func testParsesCodexFractionalAndWholeSecondTimestamps() {
         XCTAssertNotNil(MetagentCore.parseSkillUsageTimestamp("2026-07-19T12:00:00.000Z"))
         XCTAssertNotNil(MetagentCore.parseSkillUsageTimestamp("2026-07-19T12:00:00Z"))
@@ -48,6 +104,7 @@ final class SkillUsageTests: XCTestCase {
         )
 
         let report = try MetagentCore.refreshSkillUsage(options: fixture.options)
+        XCTAssertEqual(try MetagentCore.readSkillUsageSnapshot(databasePath: fixture.database.path), report.snapshot)
         XCTAssertEqual(
             MetagentCore.loadCachedSkillUsageSnapshot(databasePath: fixture.database.path),
             report.snapshot

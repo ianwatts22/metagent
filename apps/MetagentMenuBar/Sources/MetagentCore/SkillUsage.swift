@@ -5,6 +5,8 @@ import SQLite3
 
 public struct SkillUsageRefreshOptions: Sendable, Equatable {
     public var sessionRoots: [String]
+    public var includeCompressedArchives = false
+    public var includeClaude = false
     public var databasePath: String?
     public var maxBytes: Int64
     public var maxFiles: Int
@@ -153,6 +155,11 @@ public extension MetagentCore {
         try? SkillUsageStore(path: databasePath).snapshot()
     }
 
+    /// CLI and analysis callers must distinguish unavailable evidence from zero reads.
+    static func readSkillUsageSnapshot(databasePath: String? = nil) throws -> SkillUsageSnapshot {
+        try SkillUsageStore(path: databasePath, createDirectory: false).readSnapshot()
+    }
+
     /// A small, privacy-protected materialization used only to paint warm
     /// launches. The SQLite event store remains authoritative; callers that
     /// need current data must use `loadSkillUsageSnapshot` or run a refresh.
@@ -244,7 +251,7 @@ private struct UsageSource: Sendable {
     let path: String
     let size: Int64
     let modifiedAt: Double
-    let fileIdentity: String
+    var fileIdentity: String
     let prefixFingerprint: String
     var checkpoint: UsageSourceCheckpoint?
 }
@@ -798,15 +805,28 @@ private final class UsageSourceCatalogWatcher: @unchecked Sendable {
         state.markDirty()
     }
 
+    private var injectedBatchForTesting: UsageSourceCatalogWatcherState?
+
     func modifiedFilesForReuse() -> Set<String>? {
         guard isStarted, let stream else { return nil }
+        if let batch = injectedBatchForTesting {
+            injectedBatchForTesting = nil
+            return batch.consumeModifiedFiles()
+        }
         FSEventStreamFlushSync(stream)
         queue.sync {}
         return state.consumeModifiedFiles()
     }
 
     func recordFileEventForTesting(path: String, flags: FSEventStreamEventFlags) {
-        state.handle(flags, eventID: 0, eventPath: path)
+        // The cache lock serializes injection and consumption. Native events
+        // (including late fixture renames) stay queued for the following refresh.
+        if injectedBatchForTesting == nil {
+            let batch = UsageSourceCatalogWatcherState()
+            batch.arm(baselineEventID: 0)
+            injectedBatchForTesting = batch
+        }
+        injectedBatchForTesting?.handle(flags, eventID: 1, eventPath: path)
     }
 }
 
@@ -1268,13 +1288,14 @@ private final class SkillUsageStore {
     private var refreshDatabase: OpaquePointer?
     private(set) var databaseOpenCount = 0
 
-    init(path: String?) throws {
+    init(path: String?, createDirectory: Bool = true) throws {
         if let path {
             self.path = URL(fileURLWithPath: path)
         } else {
             self.path = homeURL().standardizedFileURL
                 .appendingPathComponent("Library/Application Support/Metagent/usage.sqlite")
         }
+        guard createDirectory else { return }
         try fileManager.createDirectory(
             at: self.path.deletingLastPathComponent(),
             withIntermediateDirectories: true
@@ -1351,7 +1372,7 @@ private final class SkillUsageStore {
         var sources = UsageSourceCatalogCache.shared.sources(
             key: catalogKey,
             roots: catalogRoots,
-            allowsReuse: options.reusesSourceCatalog,
+            allowsReuse: options.reusesSourceCatalog && !options.includeCompressedArchives,
             maximumAgeSeconds: options.sourceCatalogMaximumAgeSeconds,
             metadata: self.sourceMetadata,
             materialize: { items in
@@ -1364,11 +1385,27 @@ private final class SkillUsageStore {
             discover: {
                 self.discoverSources(
                     roots: options.sessionRoots,
+                    includeArchives: options.includeCompressedArchives,
                     checkpoints: checkpoints,
                     checkpointsByIdentity: checkpointsByIdentity
                 )
             }
         )
+        var claudePaths = Set<String>()
+        if options.includeClaude {
+            let claudeRoot = homeURL().appendingPathComponent(".claude/projects", isDirectory: true)
+                .standardizedFileURL
+            var claudeSources = discoverSources(
+                roots: [claudeRoot.path], checkpoints: checkpoints, checkpointsByIdentity: checkpointsByIdentity
+            ).filter { SkillUsageRecordDecoder.isClaudeSession($0.path, root: claudeRoot.path) }
+            // A file previously visited by the Codex decoder needs its own Claude cursor.
+            for index in claudeSources.indices where !claudeSources[index].fileIdentity.isEmpty {
+                claudeSources[index].fileIdentity = "claude:" + claudeSources[index].fileIdentity
+            }
+            claudePaths = Set(claudeSources.map(\.path))
+            sources.removeAll { claudePaths.contains($0.path) }
+            sources += claudeSources
+        }
         let sourcePaths = Set(sources.map(\.path))
         var migrations: [(oldPath: String, newPath: String, sourceIndex: Int)] = []
         let orphanedByIdentity = Dictionary(grouping: checkpoints.filter {
@@ -1395,7 +1432,7 @@ private final class SkillUsageStore {
                             turnID: event.turnID,
                             cwd: event.cwd,
                             sourcePath: migration.newPath,
-                            callID: event.callID
+                            callID: event.callID, claudeTool: event.claudeTool
                         )
                     }
                 }
@@ -1416,7 +1453,9 @@ private final class SkillUsageStore {
             let prefixChanged = !checkpoint.prefixFingerprint.isEmpty
                 && !source.prefixFingerprint.isEmpty
                 && checkpoint.prefixFingerprint != source.prefixFingerprint
-            return shrank || identityChanged || prefixChanged
+            let replacedArchive = source.path.hasSuffix(".zst")
+                && (source.size != checkpoint.fileSize || source.modifiedAt != checkpoint.modifiedAt)
+            return shrank || identityChanged || prefixChanged || replacedArchive
         }
         let resetPaths = resetIndices.map { sources[$0].path }
         if !resetPaths.isEmpty {
@@ -1455,17 +1494,25 @@ private final class SkillUsageStore {
             let source = sources[sourceIndex]
             let state = try loadSourceState(path: source.path) ?? UsageSourceState()
             let remainingBudget = max(1, options.maxBytes - bytesRead)
-            let result = parse(
-                source: source,
-                state: state,
-                maxBytes: remainingBudget,
-                maxRecordBytes: options.maxRecordBytes,
-                throttleEveryBytes: options.throttleEveryBytes,
-                throttleDelayMilliseconds: options.throttleDelayMilliseconds,
-                throttleOffset: bytesRead,
-                deadline: deadline,
-                identityCache: &identityCache
-            )
+            let result: FileParseResult
+            do {
+                result = try parse(
+                    source: source,
+                    claude: claudePaths.contains(source.path),
+                    state: state,
+                    maxBytes: remainingBudget,
+                    maxRecordBytes: options.maxRecordBytes,
+                    throttleEveryBytes: options.throttleEveryBytes,
+                    throttleDelayMilliseconds: options.throttleDelayMilliseconds,
+                    throttleOffset: bytesRead,
+                    deadline: deadline,
+                    identityCache: &identityCache
+                )
+            } catch let error as CocoaError where source.path.hasSuffix(".zst") {
+                warnings.append("Could not decode \(source.path): \(error.localizedDescription)")
+                // Failed inputs have no cursor. Let older valid sources use the slice.
+                continue
+            }
             let added = try save(result: result, source: source)
             let checkpoint = UsageSourceCheckpoint(state: result.state)
             checkpoints[source.path] = checkpoint
@@ -1770,11 +1817,31 @@ private final class SkillUsageStore {
         }
     }
 
+    func readSnapshot() throws -> SkillUsageSnapshot {
+        // A fresh installation has no index. Permission and SQLite errors must propagate.
+        var info = stat()
+        if lstat(path.path, &info) != 0, errno == ENOENT {
+            return .empty
+        }
+        var db: OpaquePointer?
+        defer { sqlite3_close(db) }
+        guard sqlite3_open_v2(path.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else {
+            throw databaseError(db, "open usage index for reading")
+        }
+        try exec(db, "PRAGMA busy_timeout=2500;")
+        try exec(db, "PRAGMA temp_store=MEMORY;")
+        return try consistentSnapshot(db)
+    }
+
     func snapshot() throws -> SkillUsageSnapshot {
         var db: OpaquePointer?
         try open(&db)
         defer { closeDatabase(db) }
         try createSchema(db)
+        return try consistentSnapshot(db)
+    }
+
+    private func consistentSnapshot(_ db: OpaquePointer?) throws -> SkillUsageSnapshot {
         try exec(db, "BEGIN;")
         do {
             let snapshot = try snapshot(db)
@@ -2050,8 +2117,8 @@ private final class SkillUsageStore {
             SUM(CASE WHEN julianday(occurred_at) >= julianday('now', '-30 days') THEN 1 ELSE 0 END) AS recent30,
             COUNT(DISTINCT session_id || char(0) || turn_id) AS turns,
             COUNT(DISTINCT session_id) AS threads,
-            SUM(CASE WHEN evidence = 'otel' THEN 1 ELSE 0 END) AS direct,
-            SUM(CASE WHEN evidence != 'otel' THEN 1 ELSE 0 END) AS inferred,
+            SUM(CASE WHEN evidence IN ('otel','claude_skill') THEN 1 ELSE 0 END) AS direct,
+            SUM(CASE WHEN evidence NOT IN ('otel','claude_skill') THEN 1 ELSE 0 END) AS inferred,
             MIN(occurred_at) AS first_time, MAX(occurred_at) AS last_time
           FROM normalized JOIN identity_counts USING (skill_id)
           GROUP BY aggregate_id
@@ -2075,7 +2142,10 @@ private final class SkillUsageStore {
         defer { sqlite3_finalize(statement) }
 
         var summaries: [SkillUsageSummary] = []
-        while sqlite3_step(statement) == SQLITE_ROW {
+        while true {
+            let step = sqlite3_step(statement)
+            if step == SQLITE_DONE { break }
+            guard step == SQLITE_ROW else { throw databaseError(db, "read usage summaries") }
             summaries.append(SkillUsageSummary(
                 id: text(statement, 0),
                 skillName: text(statement, 1),
@@ -2180,6 +2250,7 @@ private final class SkillUsageStore {
 
     private func discoverSources(
         roots: [String],
+        includeArchives: Bool = false,
         checkpoints: [String: UsageSourceCheckpoint],
         checkpointsByIdentity: [String: UsageSourceCheckpointRecord]
     ) -> [UsageSource] {
@@ -2204,6 +2275,7 @@ private final class SkillUsageStore {
             var rootSources: [UsageSource] = []
             if discoverSourcesWithBulkAttributes(
                 in: root,
+                includeArchives: includeArchives,
                 checkpoints: checkpoints,
                 checkpointsByIdentity: checkpointsByIdentity,
                 sources: &rootSources
@@ -2220,7 +2292,11 @@ private final class SkillUsageStore {
                 includingPropertiesForKeys: nil,
                 options: [.skipsHiddenFiles, .skipsPackageDescendants]
             ) else { continue }
-            for case let fileURL as URL in enumerator where fileURL.pathExtension == "jsonl" {
+            for case let fileURL as URL in enumerator {
+                guard fileURL.pathExtension == "jsonl"
+                    || (includeArchives && UsageArchive.matches(fileURL.lastPathComponent)
+                        && (try? fileURL.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == false)
+                else { continue }
                 let path = fileURL.path
                 appendSource(
                     path: path,
@@ -2300,6 +2376,7 @@ private final class SkillUsageStore {
     /// pass per JSONL file while preserving a complete foreground scan.
     private func discoverSourcesWithBulkAttributes(
         in directory: URL,
+        includeArchives: Bool,
         checkpoints: [String: UsageSourceCheckpoint],
         checkpointsByIdentity: [String: UsageSourceCheckpointRecord],
         sources: inout [UsageSource]
@@ -2441,6 +2518,7 @@ private final class SkillUsageStore {
                        traversalValues?.isPackage != true,
                        !discoverSourcesWithBulkAttributes(
                            in: entryURL,
+                           includeArchives: includeArchives,
                            checkpoints: checkpoints,
                            checkpointsByIdentity: checkpointsByIdentity,
                            sources: &sources
@@ -2450,7 +2528,9 @@ private final class SkillUsageStore {
                     }
                     continue
                 }
-                guard parsed.name.hasSuffix(".jsonl") else { continue }
+                guard parsed.name.hasSuffix(".jsonl")
+                    || (includeArchives && parsed.objectType == fsobj_type_t(VREG.rawValue)
+                        && UsageArchive.matches(parsed.name)) else { continue }
                 let path = entryPath
                 let metadata = parsed.objectType == fsobj_type_t(VLNK.rawValue)
                     ? sourceMetadata(path: path)
@@ -2516,6 +2596,7 @@ private final class SkillUsageStore {
 
     private func parse(
         source: UsageSource,
+        claude: Bool,
         state initialState: UsageSourceState,
         maxBytes: Int64,
         maxRecordBytes: Int64,
@@ -2524,8 +2605,10 @@ private final class SkillUsageStore {
         throttleOffset: Int64,
         deadline: ContinuousClock.Instant?,
         identityCache: inout [String: ParsedSkillIdentity]
-    ) -> FileParseResult {
-        guard let file = fopen(source.path, "r") else {
+    ) throws -> FileParseResult {
+        let compressed = source.path.hasSuffix(".jsonl.zst")
+        let archive = compressed ? try UsageArchive.open(path: source.path) : nil
+        guard let file = archive ?? fopen(source.path, "r") else {
             return FileParseResult(
                 state: initialState,
                 events: [],
@@ -2572,13 +2655,16 @@ private final class SkillUsageStore {
         var nextThrottleAt = throttleEveryBytes > 0
             ? ((throttleOffset / throttleEveryBytes) + 1) * throttleEveryBytes
             : 0
+        // A compressed frame is one scheduling unit. Only checkpoint a full,
+        // validated stream, using the compressed length for the source cursor.
+        let budget = compressed ? Int64.max : maxBytes
         while true {
             // Finish at least one record even with a tiny time budget, then
             // checkpoint at a record boundary so the next slice never replays
             // already committed events or mistakes a yield for a stalled file.
-            if bytesRead > 0, let deadline, ContinuousClock.now >= deadline { break }
+            if !compressed, bytesRead > 0, let deadline, ContinuousClock.now >= deadline { break }
             let lineStart = Int64(ftello(file))
-            let remainingLineBudget = maxBytes - bytesRead
+            let remainingLineBudget = budget - bytesRead
             guard remainingLineBudget > 0 else { break }
             // The refresh byte limit is a soft scheduling boundary, not a
             // record-size limit. If a record does not fit at the end of this
@@ -2601,25 +2687,31 @@ private final class SkillUsageStore {
                 state.offset = Int64(ftello(file))
                 bytesRead += max(0, state.offset - lineStart)
                 warning = "Skipped oversized JSONL record in \(source.path) at byte \(lineStart)"
+                if compressed { continue }
                 break
             }
             let lineBytes = Int64(read.data.count)
             bytesRead += lineBytes
-            if !read.isTerminated {
+            if !read.isTerminated && !compressed {
                 fseeko(file, off_t(lineStart), SEEK_SET)
                 state.offset = lineStart
                 break
             }
             state.offset = Int64(ftello(file))
-            decoder.parseLine(
-                read.data,
-                lineOffset: lineStart,
-                sourcePath: source.path,
-                state: &state,
-                identityCache: &identityCache,
-                events: &events,
-                runs: &runs
-            )
+            if claude {
+                decoder.parseClaudeLine(read.data, sourcePath: source.path, state: &state,
+                                        identityCache: &identityCache, events: &events)
+            } else {
+                decoder.parseLine(
+                    read.data,
+                    lineOffset: lineStart,
+                    sourcePath: source.path,
+                    state: &state,
+                    identityCache: &identityCache,
+                    events: &events,
+                    runs: &runs
+                )
+            }
             if throttleEveryBytes > 0,
                throttleDelayMilliseconds > 0,
                throttleOffset + bytesRead >= nextThrottleAt
@@ -2630,9 +2722,15 @@ private final class SkillUsageStore {
                 )
                 nextThrottleAt += throttleEveryBytes * crossedIntervals
             }
-            if bytesRead >= maxBytes { break }
+            if bytesRead >= budget { break }
         }
 
+        if compressed {
+            guard feof(file) != 0, ferror(file) == 0 else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            state.offset = source.size
+        }
         return FileParseResult(
             state: state,
             events: events,
@@ -2690,7 +2788,7 @@ private final class SkillUsageStore {
                   event_id, skill_id, skill_name, canonical_path, scope,
                   occurred_at, session_id, turn_id, cwd, evidence,
                   invocation_kind, confidence, source_path, call_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'session_backfill', 'skill_file_read', 'observed', ?, ?);
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'observed', ?, ?);
                 """, &statement)
                 defer { sqlite3_finalize(statement) }
                 bind(statement, 1, event.id)
@@ -2702,8 +2800,11 @@ private final class SkillUsageStore {
                 bind(statement, 7, event.sessionID)
                 bind(statement, 8, event.turnID)
                 bind(statement, 9, event.cwd)
-                bind(statement, 10, event.sourcePath)
-                bind(statement, 11, event.callID)
+                let direct = event.claudeTool == "Skill"
+                bind(statement, 10, direct ? "claude_skill" : "session_backfill")
+                bind(statement, 11, direct ? "skill_tool" : "skill_file_read")
+                bind(statement, 12, event.sourcePath)
+                bind(statement, 13, event.callID)
                 guard sqlite3_step(statement) == SQLITE_DONE else {
                     throw databaseError(db, "insert usage event")
                 }
@@ -3235,7 +3336,10 @@ private final class SkillUsageStore {
         try prepare(db, "SELECT key, value FROM \(table);", &statement)
         defer { sqlite3_finalize(statement) }
         var values: [String: String] = [:]
-        while sqlite3_step(statement) == SQLITE_ROW {
+        while true {
+            let step = sqlite3_step(statement)
+            if step == SQLITE_DONE { break }
+            guard step == SQLITE_ROW else { throw databaseError(db, "read usage metadata") }
             values[text(statement, 0)] = text(statement, 1)
         }
         return values

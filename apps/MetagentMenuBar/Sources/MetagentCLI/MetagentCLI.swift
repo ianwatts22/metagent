@@ -621,7 +621,7 @@ struct MetagentCLI {
         switch command {
         case "status":
             let json = try parseJSONOnly(Array(args.dropFirst()), command: "usage status")
-            let snapshot = MetagentCore.loadSkillUsageSnapshot() ?? .empty
+            let snapshot = try MetagentCore.readSkillUsageSnapshot()
             if json {
                 try printJSON(snapshot)
             } else {
@@ -630,11 +630,15 @@ struct MetagentCLI {
         case "refresh":
             var maxBytes: Int64 = 64 * 1_024 * 1_024
             var maxFiles = 100
+            var includeArchives = false
+            var includeClaude = false
             var json = false
             var index = 0
             let flags = Array(args.dropFirst())
             while index < flags.count {
                 switch flags[index] {
+                case "--include-archives": includeArchives = true
+                case "--include-claude": includeClaude = true
                 case "--max-bytes":
                     maxBytes = try readPositiveInt("--max-bytes", args: flags, index: &index)
                 case "--max-files":
@@ -646,15 +650,21 @@ struct MetagentCLI {
                 }
                 index += 1
             }
-            let report = try MetagentCore.refreshSkillUsage(options: SkillUsageRefreshOptions(
+            var options = SkillUsageRefreshOptions(
                 maxBytes: maxBytes,
                 maxFiles: maxFiles
-            ))
+            )
+            options.includeCompressedArchives = includeArchives
+            options.includeClaude = includeClaude
+            let report = try MetagentCore.refreshSkillUsage(options: options)
             if json {
                 try printJSON(report)
             } else {
                 print("read \(report.filesRead) files / \(ByteCountFormatter.string(fromByteCount: report.bytesRead, countStyle: .file))")
                 print("added \(report.invocationsAdded) invocation records")
+                for warning in report.warnings {
+                    FileHandle.standardError.write(Data("warning: \(warning)\n".utf8))
+                }
                 printUsageSnapshot(report.snapshot)
             }
         case "help", "--help", "-h":
@@ -674,7 +684,7 @@ struct MetagentCLI {
         case "sample":
             let json = try parseJSONOnly(Array(args.dropFirst()), command: "history sample")
             let report = try MetagentCore.scanPortfolio()
-            let usage = MetagentCore.loadSkillUsageSnapshot() ?? .empty
+            let usage = try MetagentCore.readSkillUsageSnapshot()
             let capture = try MetagentCore.captureSkillHistory(
                 projects: report.projects,
                 usage: usage,
@@ -1233,6 +1243,7 @@ struct MetagentCLI {
             ? Double(snapshot.processedBytes) / Double(snapshot.totalBytes)
             : 0
         print("usage: \(snapshot.totalInvocations) invocations across \(snapshot.summaries.count) observed skills")
+        print("last index update: \(snapshot.lastUpdatedAt ?? "never")")
         if snapshot.isParserUpgradeBackfill {
             let displayVersion = snapshot.displayParserVersion.map(String.init) ?? "unknown"
             print("parser: showing v\(displayVersion) while v\(snapshot.targetParserVersion) backfills")
@@ -1434,7 +1445,7 @@ struct MetagentCLI {
 
         Usage:
           metagent usage status [--json]
-          metagent usage refresh [--max-bytes N] [--max-files N] [--json]
+          metagent usage refresh [--include-archives] [--include-claude] [--max-bytes N] [--max-files N] [--json]
         """)
     }
 

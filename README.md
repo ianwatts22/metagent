@@ -202,10 +202,28 @@ Metagent stores generated state outside the repository:
 - skill usage: `~/Library/Application Support/Metagent/usage.sqlite`
 - evaluations: `~/Library/Application Support/Metagent/skill-evaluations-v1.json`
 
-Usage history is derived from observed `SKILL.md` reads in retained Codex JSONL
-sessions. Metagent stores normalized identity, timestamps, thread/turn IDs, and
-evidence metadata—not prompts or tool-output content. Missing telemetry is never
-treated as proof that a skill is useless.
+`metagent usage status --json` reads the local index without updating it. Check
+`last_updated_at` and `is_backfill_complete` before interpreting quiet skills.
+Read errors propagate to the caller. The menu bar app refreshes while running.
+For a headless Mac, schedule the same incremental command at login or periodically.
+
+```sh
+metagent usage refresh --include-archives --include-claude --max-files 100 --json
+```
+
+By default refresh checks retained Codex JSONL sessions. The optional archive
+flag adds `rollout-*.jsonl.zst` files in both Codex session trees using zstd. A
+compressed file is one scheduling unit, up to 3 GiB expanded in a private
+temporary file. The Claude flag adds local `~/.claude/projects` sessions. Only
+matching successful results count. A resolved Claude Skill call is direct,
+while supported reads are inferred. Unresolvable names, unretained sessions
+and remote-only activity can be missing. Check warnings and repeat while
+`has_more` is true and the cursor advances. Counts persist across narrower
+refreshes. File progress describes the latest scan's sources.
+
+The index stores identity, time, local paths, thread and tool identifiers and
+evidence type. It omits prompts and tool output. A read does not establish
+that the instructions helped, and missing evidence cannot establish disuse.
 
 Passive MCP health reads local client configuration. It does not start servers,
 contact providers, inspect secrets, or claim that a configured server was
