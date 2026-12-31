@@ -251,7 +251,7 @@ private struct UsageSource: Sendable {
     let path: String
     let size: Int64
     let modifiedAt: Double
-    let fileIdentity: String
+    var fileIdentity: String
     let prefixFingerprint: String
     var checkpoint: UsageSourceCheckpoint?
 }
@@ -1359,7 +1359,7 @@ private final class SkillUsageStore {
         var sources = UsageSourceCatalogCache.shared.sources(
             key: catalogKey,
             roots: catalogRoots,
-            allowsReuse: options.reusesSourceCatalog,
+            allowsReuse: options.reusesSourceCatalog && !options.includeCompressedArchives,
             maximumAgeSeconds: options.sourceCatalogMaximumAgeSeconds,
             metadata: self.sourceMetadata,
             materialize: { items in
@@ -1372,6 +1372,7 @@ private final class SkillUsageStore {
             discover: {
                 self.discoverSources(
                     roots: options.sessionRoots,
+                    includeArchives: options.includeCompressedArchives,
                     checkpoints: checkpoints,
                     checkpointsByIdentity: checkpointsByIdentity
                 )
@@ -1380,26 +1381,16 @@ private final class SkillUsageStore {
         var claudePaths = Set<String>()
         if options.includeClaude {
             let claudeRoot = homeURL().appendingPathComponent(".claude/projects", isDirectory: true)
-            let claudeSources = discoverSources(
+            var claudeSources = discoverSources(
                 roots: [claudeRoot.path], checkpoints: checkpoints, checkpointsByIdentity: checkpointsByIdentity
             )
+            // A file previously visited by the Codex decoder needs its own Claude cursor.
+            for index in claudeSources.indices where !claudeSources[index].fileIdentity.isEmpty {
+                claudeSources[index].fileIdentity = "claude:" + claudeSources[index].fileIdentity
+            }
             claudePaths = Set(claudeSources.map(\.path))
             sources.removeAll { claudePaths.contains($0.path) }
             sources += claudeSources
-        }
-        if options.includeCompressedArchives {
-            let root = skillUsageCodexHomeURL().appendingPathComponent("archived_sessions", isDirectory: true)
-            if fileManager.fileExists(atPath: root.path) {
-                for name in try fileManager.contentsOfDirectory(atPath: root.path)
-                    where name.hasPrefix("rollout-") && name.hasSuffix(".jsonl.zst")
-                {
-                    let path = root.path + "/" + name
-                    var info = stat()
-                    guard lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { continue }
-                    appendSource(path: path, metadata: sourceMetadata(path: path),
-                                 checkpoints: checkpoints, checkpointsByIdentity: checkpointsByIdentity, sources: &sources)
-                }
-            }
         }
         let sourcePaths = Set(sources.map(\.path))
         var migrations: [(oldPath: String, newPath: String, sourceIndex: Int)] = []
@@ -1427,7 +1418,7 @@ private final class SkillUsageStore {
                             turnID: event.turnID,
                             cwd: event.cwd,
                             sourcePath: migration.newPath,
-                            callID: event.callID, directClaudeSkill: event.directClaudeSkill
+                            callID: event.callID, claudeTool: event.claudeTool
                         )
                     }
                 }
@@ -1448,7 +1439,9 @@ private final class SkillUsageStore {
             let prefixChanged = !checkpoint.prefixFingerprint.isEmpty
                 && !source.prefixFingerprint.isEmpty
                 && checkpoint.prefixFingerprint != source.prefixFingerprint
-            return shrank || identityChanged || prefixChanged
+            let replacedArchive = source.path.hasSuffix(".zst")
+                && (source.size != checkpoint.fileSize || source.modifiedAt != checkpoint.modifiedAt)
+            return shrank || identityChanged || prefixChanged || replacedArchive
         }
         let resetPaths = resetIndices.map { sources[$0].path }
         if !resetPaths.isEmpty {
@@ -1503,7 +1496,7 @@ private final class SkillUsageStore {
                 )
             } catch let error as CocoaError where source.path.hasSuffix(".zst") {
                 warnings.append("Could not decode \(source.path): \(error.localizedDescription)")
-                filesRead += 1
+                // Failed inputs have no cursor. Let older valid sources use the slice.
                 continue
             }
             let added = try save(result: result, source: source)
@@ -2243,6 +2236,7 @@ private final class SkillUsageStore {
 
     private func discoverSources(
         roots: [String],
+        includeArchives: Bool = false,
         checkpoints: [String: UsageSourceCheckpoint],
         checkpointsByIdentity: [String: UsageSourceCheckpointRecord]
     ) -> [UsageSource] {
@@ -2267,6 +2261,7 @@ private final class SkillUsageStore {
             var rootSources: [UsageSource] = []
             if discoverSourcesWithBulkAttributes(
                 in: root,
+                includeArchives: includeArchives,
                 checkpoints: checkpoints,
                 checkpointsByIdentity: checkpointsByIdentity,
                 sources: &rootSources
@@ -2283,7 +2278,11 @@ private final class SkillUsageStore {
                 includingPropertiesForKeys: nil,
                 options: [.skipsHiddenFiles, .skipsPackageDescendants]
             ) else { continue }
-            for case let fileURL as URL in enumerator where fileURL.pathExtension == "jsonl" {
+            for case let fileURL as URL in enumerator {
+                guard fileURL.pathExtension == "jsonl"
+                    || (includeArchives && UsageArchive.matches(fileURL.lastPathComponent)
+                        && (try? fileURL.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == false)
+                else { continue }
                 let path = fileURL.path
                 appendSource(
                     path: path,
@@ -2363,6 +2362,7 @@ private final class SkillUsageStore {
     /// pass per JSONL file while preserving a complete foreground scan.
     private func discoverSourcesWithBulkAttributes(
         in directory: URL,
+        includeArchives: Bool,
         checkpoints: [String: UsageSourceCheckpoint],
         checkpointsByIdentity: [String: UsageSourceCheckpointRecord],
         sources: inout [UsageSource]
@@ -2504,6 +2504,7 @@ private final class SkillUsageStore {
                        traversalValues?.isPackage != true,
                        !discoverSourcesWithBulkAttributes(
                            in: entryURL,
+                           includeArchives: includeArchives,
                            checkpoints: checkpoints,
                            checkpointsByIdentity: checkpointsByIdentity,
                            sources: &sources
@@ -2513,7 +2514,9 @@ private final class SkillUsageStore {
                     }
                     continue
                 }
-                guard parsed.name.hasSuffix(".jsonl") else { continue }
+                guard parsed.name.hasSuffix(".jsonl")
+                    || (includeArchives && parsed.objectType == fsobj_type_t(VREG.rawValue)
+                        && UsageArchive.matches(parsed.name)) else { continue }
                 let path = entryPath
                 let metadata = parsed.objectType == fsobj_type_t(VLNK.rawValue)
                     ? sourceMetadata(path: path)
@@ -2783,7 +2786,7 @@ private final class SkillUsageStore {
                 bind(statement, 7, event.sessionID)
                 bind(statement, 8, event.turnID)
                 bind(statement, 9, event.cwd)
-                let direct = event.directClaudeSkill == true
+                let direct = event.claudeTool == "Skill"
                 bind(statement, 10, direct ? "claude_skill" : "session_backfill")
                 bind(statement, 11, direct ? "skill_tool" : "skill_file_read")
                 bind(statement, 12, event.sourcePath)

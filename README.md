@@ -212,7 +212,7 @@ metagent usage refresh --include-archives --include-claude --max-files 100 --jso
 ```
 
 By default refresh checks retained Codex JSONL sessions. The optional archive
-flag adds local `archived_sessions/rollout-*.jsonl.zst` files using zstd. A
+flag adds `rollout-*.jsonl.zst` files in both Codex session trees using zstd. A
 compressed file is one scheduling unit, up to 3 GiB expanded in a private
 temporary file. The Claude flag adds local `~/.claude/projects` sessions. Only
 matching successful results count. A resolved Claude Skill call is direct,

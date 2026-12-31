@@ -41,6 +41,23 @@ final class SkillUsageTests: XCTestCase {
         XCTAssertEqual(fread(&bytes, 1, original.count, file), original.count)
         XCTAssertEqual(Data(bytes), original)
         XCTAssertEqual(try Data(contentsOf: compressed), source)
+        let nested = fixture.sessions.appendingPathComponent("2026/12/01")
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+        let good = nested.appendingPathComponent("rollout-first.jsonl.zst")
+        try source.write(to: good)
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1)], ofItemAtPath: good.path)
+        let bad = nested.appendingPathComponent("rollout-later.jsonl.zst")
+        try Data(source.dropLast()).write(to: bad)
+        var options = fixture.options
+        options.includeCompressedArchives = true
+        options.maxFiles = 1
+        let first = try MetagentCore.refreshSkillUsage(options: options)
+        XCTAssertEqual(first.snapshot.totalFiles, 2)
+        XCTAssertEqual(first.snapshot.completedFiles, 1)
+        XCTAssertEqual(first.warnings.count, 1)
+        XCTAssertEqual(try MetagentCore.refreshSkillUsage(options: options).filesRead, 0)
+        try (source + source).write(to: good)
+        XCTAssertEqual(try MetagentCore.refreshSkillUsage(options: options).filesRead, 1)
         try Data(source.dropLast()).write(to: compressed)
         XCTAssertThrowsError(try UsageArchive.open(path: compressed.path))
     }

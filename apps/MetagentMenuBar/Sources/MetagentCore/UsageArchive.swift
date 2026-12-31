@@ -2,6 +2,10 @@ import Darwin
 import Foundation
 
 enum UsageArchive {
+    static func matches(_ name: String) -> Bool {
+        name.hasPrefix("rollout-") && name.hasSuffix(".jsonl.zst")
+    }
+
     // A private, unlinked scratch file keeps the ordinary bounded JSONL reader
     // seekable without expanding any session into the user's Codex directory.
     static func open(path: String) throws -> UnsafeMutablePointer<FILE> {
@@ -19,11 +23,14 @@ enum UsageArchive {
         decoder.standardOutput = pipe
         decoder.standardInput = FileHandle.nullDevice
         decoder.standardError = FileHandle.nullDevice
+        let finished = DispatchGroup()
+        finished.enter()
+        decoder.terminationHandler = { _ in finished.leave() }
         do {
             try decoder.run()
             defer {
                 try? pipe.fileHandleForReading.close()
-                decoder.waitUntilExit()
+                finished.wait()
             }
             var bytes = 0
             while let chunk = try pipe.fileHandleForReading.read(upToCount: 256 * 1024), !chunk.isEmpty {
@@ -32,7 +39,7 @@ enum UsageArchive {
                 let written = chunk.withUnsafeBytes { fwrite($0.baseAddress, 1, $0.count, file) }
                 guard written == chunk.count else { throw CocoaError(.fileWriteUnknown) }
             }
-            decoder.waitUntilExit()
+            finished.wait()
             guard decoder.terminationStatus == 0 else { throw CocoaError(.fileReadCorruptFile) }
             guard fflush(file) == 0 else { throw CocoaError(.fileWriteUnknown) }
             return file

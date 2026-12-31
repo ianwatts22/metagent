@@ -36,7 +36,7 @@ struct ParsedUsageEvent: Codable, Sendable {
     let cwd: String
     let sourcePath: String
     let callID: String
-    var directClaudeSkill: Bool? = nil
+    var claudeTool: String? = nil
 }
 
 struct ParsedAgentRun: Sendable {
@@ -75,12 +75,22 @@ struct SkillUsageRecordDecoder {
               let message = record["message"] as? [String: Any],
               let blocks = message["content"] as? [[String: Any]] else { return }
         let sessionID = "claude:" + session
+        if state.coverageStartedAt.isEmpty || timestamp < state.coverageStartedAt,
+           MetagentCore.parseSkillUsageTimestamp(timestamp) != nil {
+            state.coverageStartedAt = timestamp
+        }
         for block in blocks {
             if string(record["type"]) == "user", string(block["type"]) == "tool_result",
                let call = block["tool_use_id"] as? String,
                let pending = state.pendingEvents.removeValue(forKey: call) {
                 guard block["is_error"] as? Bool != true else { continue }
-                events += pending.filter { $0.sessionID == sessionID }
+                let matching = pending.filter { $0.sessionID == sessionID }
+                if matching.first?.claudeTool == "Bash" {
+                    let output = collectStrings(block["content"]).joined(separator: "\n")
+                    events += confirmedReads(matching, output: output)
+                } else {
+                    events += matching
+                }
                 continue
             }
             guard string(record["type"]) == "assistant", string(block["type"]) == "tool_use",
@@ -95,7 +105,7 @@ struct SkillUsageRecordDecoder {
             case "Skill":
                 let name = string(input["skill"])
                 guard name.range(of: #"^[a-zA-Z0-9_-]+$"#, options: .regularExpression) != nil else { continue }
-                let candidates = [".claude", ".agents", "~/.claude", "~/.agents"]
+                let candidates = [".claude", "~/.claude"]
                 paths = candidates.map { "\($0)/skills/\(name)/SKILL.md" }
             default: continue
             }
@@ -120,7 +130,7 @@ struct SkillUsageRecordDecoder {
                 pending.append(ParsedUsageEvent(
                     id: id, skill: identity, occurredAt: timestamp, sessionID: sessionID,
                     turnID: turn.isEmpty ? call : turn, cwd: cwd, sourcePath: sourcePath, callID: call,
-                    directClaudeSkill: tool == "Skill"
+                    claudeTool: tool
                 ))
                 if tool == "Skill" { break }
             }

@@ -6,6 +6,9 @@ final class SkillUsageRecordDecoderTests: XCTestCase {
     func testClaudeNeedsMatchingSuccessfulResultAndIgnoresMentions() throws {
         let root = try makeTemporaryRoot(prefix: "claude-usage").resolvingSymlinksInPath()
         try writeSkillFixture(at: root.appendingPathComponent(".agents/skills/demo"))
+        try FileManager.default.createSymbolicLink(
+            at: root.appendingPathComponent(".claude"), withDestinationURL: root.appendingPathComponent(".agents")
+        )
         var state = UsageSourceState()
         var cache: [String: ParsedSkillIdentity] = [:]
         var events: [ParsedUsageEvent] = []
@@ -25,19 +28,22 @@ final class SkillUsageRecordDecoderTests: XCTestCase {
             ["type": "tool_use", "name": "Skill", "id": "direct", "input": ["skill": "demo"]],
             ["type": "tool_use", "name": "Skill", "id": "unknown", "input": ["skill": "../demo"]],
             ["type": "tool_use", "name": "Read", "id": "failed", "input": ["file_path": path]],
+            ["type": "tool_use", "name": "Bash", "id": "skipped", "input": ["command": "false && cat " + path + "; true"]],
             ["type": "tool_use", "name": "Bash", "id": "bash", "input": ["command": "cat " + path]]
         ])
         XCTAssertTrue(events.isEmpty)
-        XCTAssertEqual(state.pendingEvents.count, 3)
+        XCTAssertEqual(state.pendingEvents.count, 4)
         try parse("user", [
             ["type": "tool_result", "tool_use_id": "direct"],
             ["type": "tool_result", "tool_use_id": "direct"],
             ["type": "tool_result", "tool_use_id": "unknown"],
             ["type": "tool_result", "tool_use_id": "failed", "is_error": true],
-            ["type": "tool_result", "tool_use_id": "bash"]
+            ["type": "tool_result", "tool_use_id": "skipped", "content": ""],
+            ["type": "tool_result", "tool_use_id": "bash", "content": "name: demo"]
         ])
         XCTAssertEqual(events.map(\.callID), ["direct", "bash"])
-        XCTAssertEqual(events.map(\.directClaudeSkill), [true, false])
+        XCTAssertEqual(events.map(\.claudeTool), ["Skill", "Bash"])
+        XCTAssertEqual(state.coverageStartedAt, "2026-12-01T00:00:00Z")
         XCTAssertTrue(state.pendingEvents.isEmpty)
     }
 
