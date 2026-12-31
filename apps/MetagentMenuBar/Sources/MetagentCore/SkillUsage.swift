@@ -5,6 +5,8 @@ import SQLite3
 
 public struct SkillUsageRefreshOptions: Sendable, Equatable {
     public var sessionRoots: [String]
+    public var includeCompressedArchives = false
+    public var includeClaude = false
     public var databasePath: String?
     public var maxBytes: Int64
     public var maxFiles: Int
@@ -151,6 +153,11 @@ public struct AgentRunDurationStats: Codable, Sendable, Equatable {
 public extension MetagentCore {
     static func loadSkillUsageSnapshot(databasePath: String? = nil) -> SkillUsageSnapshot? {
         try? SkillUsageStore(path: databasePath).snapshot()
+    }
+
+    /// CLI and analysis callers must distinguish unavailable evidence from zero reads.
+    static func readSkillUsageSnapshot(databasePath: String? = nil) throws -> SkillUsageSnapshot {
+        try SkillUsageStore(path: databasePath, createDirectory: false).readSnapshot()
     }
 
     /// A small, privacy-protected materialization used only to paint warm
@@ -1268,13 +1275,14 @@ private final class SkillUsageStore {
     private var refreshDatabase: OpaquePointer?
     private(set) var databaseOpenCount = 0
 
-    init(path: String?) throws {
+    init(path: String?, createDirectory: Bool = true) throws {
         if let path {
             self.path = URL(fileURLWithPath: path)
         } else {
             self.path = homeURL().standardizedFileURL
                 .appendingPathComponent("Library/Application Support/Metagent/usage.sqlite")
         }
+        guard createDirectory else { return }
         try fileManager.createDirectory(
             at: self.path.deletingLastPathComponent(),
             withIntermediateDirectories: true
@@ -1369,6 +1377,30 @@ private final class SkillUsageStore {
                 )
             }
         )
+        var claudePaths = Set<String>()
+        if options.includeClaude {
+            let claudeRoot = homeURL().appendingPathComponent(".claude/projects", isDirectory: true)
+            let claudeSources = discoverSources(
+                roots: [claudeRoot.path], checkpoints: checkpoints, checkpointsByIdentity: checkpointsByIdentity
+            )
+            claudePaths = Set(claudeSources.map(\.path))
+            sources.removeAll { claudePaths.contains($0.path) }
+            sources += claudeSources
+        }
+        if options.includeCompressedArchives {
+            let root = skillUsageCodexHomeURL().appendingPathComponent("archived_sessions", isDirectory: true)
+            if fileManager.fileExists(atPath: root.path) {
+                for name in try fileManager.contentsOfDirectory(atPath: root.path)
+                    where name.hasPrefix("rollout-") && name.hasSuffix(".jsonl.zst")
+                {
+                    let path = root.path + "/" + name
+                    var info = stat()
+                    guard lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { continue }
+                    appendSource(path: path, metadata: sourceMetadata(path: path),
+                                 checkpoints: checkpoints, checkpointsByIdentity: checkpointsByIdentity, sources: &sources)
+                }
+            }
+        }
         let sourcePaths = Set(sources.map(\.path))
         var migrations: [(oldPath: String, newPath: String, sourceIndex: Int)] = []
         let orphanedByIdentity = Dictionary(grouping: checkpoints.filter {
@@ -1395,7 +1427,7 @@ private final class SkillUsageStore {
                             turnID: event.turnID,
                             cwd: event.cwd,
                             sourcePath: migration.newPath,
-                            callID: event.callID
+                            callID: event.callID, directClaudeSkill: event.directClaudeSkill
                         )
                     }
                 }
@@ -1455,17 +1487,25 @@ private final class SkillUsageStore {
             let source = sources[sourceIndex]
             let state = try loadSourceState(path: source.path) ?? UsageSourceState()
             let remainingBudget = max(1, options.maxBytes - bytesRead)
-            let result = parse(
-                source: source,
-                state: state,
-                maxBytes: remainingBudget,
-                maxRecordBytes: options.maxRecordBytes,
-                throttleEveryBytes: options.throttleEveryBytes,
-                throttleDelayMilliseconds: options.throttleDelayMilliseconds,
-                throttleOffset: bytesRead,
-                deadline: deadline,
-                identityCache: &identityCache
-            )
+            let result: FileParseResult
+            do {
+                result = try parse(
+                    source: source,
+                    claude: claudePaths.contains(source.path),
+                    state: state,
+                    maxBytes: remainingBudget,
+                    maxRecordBytes: options.maxRecordBytes,
+                    throttleEveryBytes: options.throttleEveryBytes,
+                    throttleDelayMilliseconds: options.throttleDelayMilliseconds,
+                    throttleOffset: bytesRead,
+                    deadline: deadline,
+                    identityCache: &identityCache
+                )
+            } catch let error as CocoaError where source.path.hasSuffix(".zst") {
+                warnings.append("Could not decode \(source.path): \(error.localizedDescription)")
+                filesRead += 1
+                continue
+            }
             let added = try save(result: result, source: source)
             let checkpoint = UsageSourceCheckpoint(state: result.state)
             checkpoints[source.path] = checkpoint
@@ -1770,11 +1810,31 @@ private final class SkillUsageStore {
         }
     }
 
+    func readSnapshot() throws -> SkillUsageSnapshot {
+        // A fresh installation has no index. Permission and SQLite errors must propagate.
+        var info = stat()
+        if lstat(path.path, &info) != 0, errno == ENOENT {
+            return .empty
+        }
+        var db: OpaquePointer?
+        defer { sqlite3_close(db) }
+        guard sqlite3_open_v2(path.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else {
+            throw databaseError(db, "open usage index for reading")
+        }
+        try exec(db, "PRAGMA busy_timeout=2500;")
+        try exec(db, "PRAGMA temp_store=MEMORY;")
+        return try consistentSnapshot(db)
+    }
+
     func snapshot() throws -> SkillUsageSnapshot {
         var db: OpaquePointer?
         try open(&db)
         defer { closeDatabase(db) }
         try createSchema(db)
+        return try consistentSnapshot(db)
+    }
+
+    private func consistentSnapshot(_ db: OpaquePointer?) throws -> SkillUsageSnapshot {
         try exec(db, "BEGIN;")
         do {
             let snapshot = try snapshot(db)
@@ -2050,8 +2110,8 @@ private final class SkillUsageStore {
             SUM(CASE WHEN julianday(occurred_at) >= julianday('now', '-30 days') THEN 1 ELSE 0 END) AS recent30,
             COUNT(DISTINCT session_id || char(0) || turn_id) AS turns,
             COUNT(DISTINCT session_id) AS threads,
-            SUM(CASE WHEN evidence = 'otel' THEN 1 ELSE 0 END) AS direct,
-            SUM(CASE WHEN evidence != 'otel' THEN 1 ELSE 0 END) AS inferred,
+            SUM(CASE WHEN evidence IN ('otel','claude_skill') THEN 1 ELSE 0 END) AS direct,
+            SUM(CASE WHEN evidence NOT IN ('otel','claude_skill') THEN 1 ELSE 0 END) AS inferred,
             MIN(occurred_at) AS first_time, MAX(occurred_at) AS last_time
           FROM normalized JOIN identity_counts USING (skill_id)
           GROUP BY aggregate_id
@@ -2075,7 +2135,10 @@ private final class SkillUsageStore {
         defer { sqlite3_finalize(statement) }
 
         var summaries: [SkillUsageSummary] = []
-        while sqlite3_step(statement) == SQLITE_ROW {
+        while true {
+            let step = sqlite3_step(statement)
+            if step == SQLITE_DONE { break }
+            guard step == SQLITE_ROW else { throw databaseError(db, "read usage summaries") }
             summaries.append(SkillUsageSummary(
                 id: text(statement, 0),
                 skillName: text(statement, 1),
@@ -2516,6 +2579,7 @@ private final class SkillUsageStore {
 
     private func parse(
         source: UsageSource,
+        claude: Bool,
         state initialState: UsageSourceState,
         maxBytes: Int64,
         maxRecordBytes: Int64,
@@ -2524,8 +2588,10 @@ private final class SkillUsageStore {
         throttleOffset: Int64,
         deadline: ContinuousClock.Instant?,
         identityCache: inout [String: ParsedSkillIdentity]
-    ) -> FileParseResult {
-        guard let file = fopen(source.path, "r") else {
+    ) throws -> FileParseResult {
+        let compressed = source.path.hasSuffix(".jsonl.zst")
+        let archive = compressed ? try UsageArchive.open(path: source.path) : nil
+        guard let file = archive ?? fopen(source.path, "r") else {
             return FileParseResult(
                 state: initialState,
                 events: [],
@@ -2572,13 +2638,16 @@ private final class SkillUsageStore {
         var nextThrottleAt = throttleEveryBytes > 0
             ? ((throttleOffset / throttleEveryBytes) + 1) * throttleEveryBytes
             : 0
+        // A compressed frame is one scheduling unit. Only checkpoint a full,
+        // validated stream, using the compressed length for the source cursor.
+        let budget = compressed ? Int64.max : maxBytes
         while true {
             // Finish at least one record even with a tiny time budget, then
             // checkpoint at a record boundary so the next slice never replays
             // already committed events or mistakes a yield for a stalled file.
-            if bytesRead > 0, let deadline, ContinuousClock.now >= deadline { break }
+            if !compressed, bytesRead > 0, let deadline, ContinuousClock.now >= deadline { break }
             let lineStart = Int64(ftello(file))
-            let remainingLineBudget = maxBytes - bytesRead
+            let remainingLineBudget = budget - bytesRead
             guard remainingLineBudget > 0 else { break }
             // The refresh byte limit is a soft scheduling boundary, not a
             // record-size limit. If a record does not fit at the end of this
@@ -2601,25 +2670,31 @@ private final class SkillUsageStore {
                 state.offset = Int64(ftello(file))
                 bytesRead += max(0, state.offset - lineStart)
                 warning = "Skipped oversized JSONL record in \(source.path) at byte \(lineStart)"
+                if compressed { continue }
                 break
             }
             let lineBytes = Int64(read.data.count)
             bytesRead += lineBytes
-            if !read.isTerminated {
+            if !read.isTerminated && !compressed {
                 fseeko(file, off_t(lineStart), SEEK_SET)
                 state.offset = lineStart
                 break
             }
             state.offset = Int64(ftello(file))
-            decoder.parseLine(
-                read.data,
-                lineOffset: lineStart,
-                sourcePath: source.path,
-                state: &state,
-                identityCache: &identityCache,
-                events: &events,
-                runs: &runs
-            )
+            if claude {
+                decoder.parseClaudeLine(read.data, sourcePath: source.path, state: &state,
+                                        identityCache: &identityCache, events: &events)
+            } else {
+                decoder.parseLine(
+                    read.data,
+                    lineOffset: lineStart,
+                    sourcePath: source.path,
+                    state: &state,
+                    identityCache: &identityCache,
+                    events: &events,
+                    runs: &runs
+                )
+            }
             if throttleEveryBytes > 0,
                throttleDelayMilliseconds > 0,
                throttleOffset + bytesRead >= nextThrottleAt
@@ -2630,9 +2705,15 @@ private final class SkillUsageStore {
                 )
                 nextThrottleAt += throttleEveryBytes * crossedIntervals
             }
-            if bytesRead >= maxBytes { break }
+            if bytesRead >= budget { break }
         }
 
+        if compressed {
+            guard feof(file) != 0, ferror(file) == 0 else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            state.offset = source.size
+        }
         return FileParseResult(
             state: state,
             events: events,
@@ -2690,7 +2771,7 @@ private final class SkillUsageStore {
                   event_id, skill_id, skill_name, canonical_path, scope,
                   occurred_at, session_id, turn_id, cwd, evidence,
                   invocation_kind, confidence, source_path, call_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'session_backfill', 'skill_file_read', 'observed', ?, ?);
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'observed', ?, ?);
                 """, &statement)
                 defer { sqlite3_finalize(statement) }
                 bind(statement, 1, event.id)
@@ -2702,8 +2783,11 @@ private final class SkillUsageStore {
                 bind(statement, 7, event.sessionID)
                 bind(statement, 8, event.turnID)
                 bind(statement, 9, event.cwd)
-                bind(statement, 10, event.sourcePath)
-                bind(statement, 11, event.callID)
+                let direct = event.directClaudeSkill == true
+                bind(statement, 10, direct ? "claude_skill" : "session_backfill")
+                bind(statement, 11, direct ? "skill_tool" : "skill_file_read")
+                bind(statement, 12, event.sourcePath)
+                bind(statement, 13, event.callID)
                 guard sqlite3_step(statement) == SQLITE_DONE else {
                     throw databaseError(db, "insert usage event")
                 }
@@ -3235,7 +3319,10 @@ private final class SkillUsageStore {
         try prepare(db, "SELECT key, value FROM \(table);", &statement)
         defer { sqlite3_finalize(statement) }
         var values: [String: String] = [:]
-        while sqlite3_step(statement) == SQLITE_ROW {
+        while true {
+            let step = sqlite3_step(statement)
+            if step == SQLITE_DONE { break }
+            guard step == SQLITE_ROW else { throw databaseError(db, "read usage metadata") }
             values[text(statement, 0)] = text(statement, 1)
         }
         return values

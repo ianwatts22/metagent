@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 // Shared with the store because it is serialized in source checkpoints.
@@ -35,6 +36,7 @@ struct ParsedUsageEvent: Codable, Sendable {
     let cwd: String
     let sourcePath: String
     let callID: String
+    var directClaudeSkill: Bool? = nil
 }
 
 struct ParsedAgentRun: Sendable {
@@ -59,6 +61,72 @@ private struct ExecutedCommand: Sendable {
 /// arrive in different refresh slices. Identity resolution reads only skill files.
 struct SkillUsageRecordDecoder {
     private let fileManager = FileManager.default
+
+    func parseClaudeLine(
+        _ data: Data, sourcePath: String, state: inout UsageSourceState, localRoot: String = homeURL().path,
+        identityCache: inout [String: ParsedSkillIdentity], events: inout [ParsedUsageEvent]
+    ) {
+        guard data.range(of: Data("tool_use".utf8)) != nil,
+              !state.pendingEvents.isEmpty || data.range(of: Data("SKILL.md".utf8)) != nil
+                || data.range(of: Data("\"Skill\"".utf8)) != nil,
+              let record = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let session = record["sessionId"] as? String, !session.isEmpty,
+              let timestamp = record["timestamp"] as? String,
+              let message = record["message"] as? [String: Any],
+              let blocks = message["content"] as? [[String: Any]] else { return }
+        let sessionID = "claude:" + session
+        for block in blocks {
+            if string(record["type"]) == "user", string(block["type"]) == "tool_result",
+               let call = block["tool_use_id"] as? String,
+               let pending = state.pendingEvents.removeValue(forKey: call) {
+                guard block["is_error"] as? Bool != true else { continue }
+                events += pending.filter { $0.sessionID == sessionID }
+                continue
+            }
+            guard string(record["type"]) == "assistant", string(block["type"]) == "tool_use",
+                  let call = block["id"] as? String, !call.isEmpty,
+                  let input = block["input"] as? [String: Any] else { continue }
+            let cwd = string(record["cwd"])
+            let paths: [String]
+            let tool = string(block["name"])
+            switch tool {
+            case "Read": paths = [string(input["file_path"])]
+            case "Bash": paths = extractExecutedSkillPaths(string(input["command"]))
+            case "Skill":
+                let name = string(input["skill"])
+                guard name.range(of: #"^[a-zA-Z0-9_-]+$"#, options: .regularExpression) != nil else { continue }
+                let candidates = [".claude", ".agents", "~/.claude", "~/.agents"]
+                paths = candidates.map { "\($0)/skills/\(name)/SKILL.md" }
+            default: continue
+            }
+            var pending: [ParsedUsageEvent] = []
+            for raw in paths where raw.hasSuffix("/SKILL.md") && raw.contains("skills/") {
+                guard raw.hasPrefix("/") || raw.hasPrefix("~/") || cwd.hasPrefix("/") else { continue }
+                let expanded = raw.hasPrefix("~/") ? localRoot + raw.dropFirst() : raw
+                let absolute = expanded.hasPrefix("/") ? expanded : cwd + "/" + expanded
+                guard absolute.hasPrefix(localRoot + "/"), !absolute.contains("/../"),
+                      !absolute.contains("/Library/CloudStorage/"), !absolute.utf8.contains(0),
+                      absolute.contains("/skills/") else { continue }
+                let path = resolve(path: absolute, cwd: cwd)
+                guard path.hasPrefix(URL(fileURLWithPath: localRoot, isDirectory: true).standardizedFileURL.path + "/"),
+                      !path.contains("/Library/CloudStorage/"),
+                      FileManager.default.isReadableFile(atPath: path) else { continue }
+                var info = stat()
+                guard stat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { continue }
+                let identity = identityCache[path] ?? identify(path: path)
+                identityCache[path] = identity
+                let id = [sessionID, call, identity.id].joined(separator: "\u{1F}")
+                let turn = string(record["requestId"])
+                pending.append(ParsedUsageEvent(
+                    id: id, skill: identity, occurredAt: timestamp, sessionID: sessionID,
+                    turnID: turn.isEmpty ? call : turn, cwd: cwd, sourcePath: sourcePath, callID: call,
+                    directClaudeSkill: tool == "Skill"
+                ))
+                if tool == "Skill" { break }
+            }
+            if !pending.isEmpty { state.pendingEvents[call] = pending }
+        }
+    }
 
     func parseLine(
         _ data: Data,
@@ -829,7 +897,8 @@ struct SkillUsageRecordDecoder {
     }
 
     private func rolloutSessionID(_ sourcePath: String) -> String? {
-        let filename = URL(fileURLWithPath: sourcePath)
+        let path = sourcePath.hasSuffix(".zst") ? String(sourcePath.dropLast(4)) : sourcePath
+        let filename = URL(fileURLWithPath: path)
             .deletingPathExtension()
             .lastPathComponent
         guard filename.count >= 36 else { return nil }

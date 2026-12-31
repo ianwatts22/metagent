@@ -388,7 +388,7 @@ public extension MetagentCore {
         readMCP: (URL, URL?, URL?, Date) -> MCPHealthSnapshot = {
             projectMCPHealth(root: $0, homeDirectory: $1, codexExecutableOverride: $2, generatedAt: $3)
         },
-        readUsage: () -> SkillUsageSnapshot? = { loadSkillUsageSnapshot() }
+        readUsage: () throws -> SkillUsageSnapshot? = { try readSkillUsageSnapshot() }
     ) throws -> ProjectAnalysisDetailPage {
         let rootURL = try resolveProjectRoot(root)
         // Shape/scope failures need no section reads. Item bounds still require
@@ -420,7 +420,7 @@ public extension MetagentCore {
                 .map(ProjectAnalysisDetailItem.mcp)
         case .usage:
             let skills = try readInventory(scanOptions)
-            items = projectUsageAnalysis(skills: skills, snapshot: readUsage() ?? .empty).summaries
+            items = try projectUsageAnalysis(skills: skills, snapshot: readUsage() ?? .empty).summaries
                 .sorted {
                     if $0.invocations30d != $1.invocations30d {
                         return $0.invocations30d > $1.invocations30d
@@ -472,7 +472,7 @@ public extension MetagentCore {
             observedAt: allMCP.observedAt
         )
         let projectMCP = allMCP.projectOnly(at: rootURL.path)
-        let usage = projectUsageAnalysis(skills: skills, snapshot: loadSkillUsageSnapshot() ?? .empty)
+        let usage = try projectUsageAnalysis(skills: skills, snapshot: readSkillUsageSnapshot())
 
         return ProjectAnalysisSnapshot(
             root: rootURL,
