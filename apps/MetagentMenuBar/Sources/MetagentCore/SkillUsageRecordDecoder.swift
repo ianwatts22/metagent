@@ -147,7 +147,7 @@ struct SkillUsageRecordDecoder {
                 guard stat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { continue }
                 let identity = identityCache[path] ?? identify(path: path)
                 identityCache[path] = identity
-                let id = [sessionID, call, identity.id].joined(separator: "\u{1F}")
+                let id = [sessionID, call, identity.canonicalPath].joined(separator: "\u{1F}")
                 let turn = string(record["requestId"])
                 pending.append(ParsedUsageEvent(
                     id: id, skill: identity, occurredAt: timestamp, sessionID: sessionID,
