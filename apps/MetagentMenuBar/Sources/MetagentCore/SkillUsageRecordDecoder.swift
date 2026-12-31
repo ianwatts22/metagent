@@ -109,12 +109,21 @@ struct SkillUsageRecordDecoder {
             guard string(record["type"]) == "assistant", string(block["type"]) == "tool_use",
                   let call = block["id"] as? String, !call.isEmpty,
                   let input = block["input"] as? [String: Any] else { continue }
-            let cwd = string(record["cwd"])
+            var cwd = string(record["cwd"])
             let paths: [String]
             let tool = string(block["name"])
             switch tool {
             case "Read": paths = [string(input["file_path"])]
-            case "Bash": paths = extractExecutedSkillPaths(string(input["command"]))
+            case "Bash":
+                let command = string(input["command"])
+                paths = extractExecutedSkillPaths(command)
+                if let directory = leadingChangeDirectory(command) {
+                    if directory.hasPrefix("~/") {
+                        cwd = localRoot + directory.dropFirst()
+                    } else {
+                        cwd = directory.hasPrefix("/") ? directory : cwd + "/" + directory
+                    }
+                }
             case "Skill":
                 let name = string(input["skill"])
                 guard name.range(of: #"^[a-zA-Z0-9_-]+$"#, options: .regularExpression) != nil else { continue }
@@ -520,18 +529,22 @@ struct SkillUsageRecordDecoder {
         if let workdir = command.workdir, !workdir.isEmpty {
             return resolve(path: workdir, cwd: sessionCWD)
         }
+        guard let directory = leadingChangeDirectory(command.text) else { return sessionCWD }
+        return resolve(path: directory, cwd: sessionCWD)
+    }
+
+    private func leadingChangeDirectory(_ command: String) -> String? {
         let pattern = #"^\s*cd\s+(?:--\s+)?(\"[^\"]+\"|'[^']+'|[^;&|\s]+)\s*&&"#
         guard let expression = try? NSRegularExpression(pattern: pattern),
               let match = expression.firstMatch(
-                in: command.text,
-                range: NSRange(command.text.startIndex..<command.text.endIndex, in: command.text)
+                in: command,
+                range: NSRange(command.startIndex..<command.endIndex, in: command)
               ),
-              let directoryRange = Range(match.range(at: 1), in: command.text)
-        else { return sessionCWD }
-        let directory = String(command.text[directoryRange])
+              let directoryRange = Range(match.range(at: 1), in: command)
+        else { return nil }
+        return String(command[directoryRange])
             .trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
             .replacingOccurrences(of: #"\ "#, with: " ")
-        return resolve(path: directory, cwd: sessionCWD)
     }
 
     /// Returns the index just past a comment or string literal starting at

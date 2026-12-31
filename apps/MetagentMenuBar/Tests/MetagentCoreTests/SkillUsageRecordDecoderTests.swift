@@ -58,6 +58,16 @@ final class SkillUsageRecordDecoderTests: XCTestCase {
         ])
         XCTAssertEqual(events.map(\.callID), ["direct", "bash"])
         XCTAssertEqual(events.map(\.claudeTool), ["Skill", "Bash"])
+        let nested = root.appendingPathComponent("nested project")
+        try writeSkillFixture(at: nested.appendingPathComponent(".agents/skills/demo"))
+        try parse("assistant", [
+            ["type": "tool_use", "name": "Bash", "id": "nested", "input": ["command": "cd 'nested project' && cat " + path]]
+        ])
+        try parse("user", [
+            ["type": "tool_result", "tool_use_id": "nested", "content": "name: demo"]
+        ])
+        XCTAssertEqual(events.last?.cwd, nested.path)
+        XCTAssertEqual(events.last?.skill.canonicalPath, nested.appendingPathComponent(".agents/skills/demo").path)
         XCTAssertEqual(state.coverageStartedAt, "2026-12-01T00:00:00Z")
         XCTAssertTrue(state.pendingEvents.isEmpty)
     }
