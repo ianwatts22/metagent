@@ -805,15 +805,28 @@ private final class UsageSourceCatalogWatcher: @unchecked Sendable {
         state.markDirty()
     }
 
+    private var injectedBatchForTesting: UsageSourceCatalogWatcherState?
+
     func modifiedFilesForReuse() -> Set<String>? {
         guard isStarted, let stream else { return nil }
+        if let batch = injectedBatchForTesting {
+            injectedBatchForTesting = nil
+            return batch.consumeModifiedFiles()
+        }
         FSEventStreamFlushSync(stream)
         queue.sync {}
         return state.consumeModifiedFiles()
     }
 
     func recordFileEventForTesting(path: String, flags: FSEventStreamEventFlags) {
-        state.handle(flags, eventID: 0, eventPath: path)
+        // The cache lock serializes injection and consumption. Native events
+        // (including late fixture renames) stay queued for the following refresh.
+        if injectedBatchForTesting == nil {
+            let batch = UsageSourceCatalogWatcherState()
+            batch.arm(baselineEventID: 0)
+            injectedBatchForTesting = batch
+        }
+        injectedBatchForTesting?.handle(flags, eventID: 1, eventPath: path)
     }
 }
 
