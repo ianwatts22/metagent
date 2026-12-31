@@ -62,6 +62,19 @@ private struct ExecutedCommand: Sendable {
 struct SkillUsageRecordDecoder {
     private let fileManager = FileManager.default
 
+    // Session folders can also contain evaluation datasets and arbitrary tool output.
+    static func isClaudeSession(_ path: String, root: String) -> Bool {
+        func canonical(_ path: String) -> String {
+            path.hasPrefix("/private/var/") || path.hasPrefix("/private/tmp/")
+                ? String(path.dropFirst("/private".count)) : path
+        }
+        let root = canonical(root)
+        let path = canonical(path)
+        guard path.hasPrefix(root + "/"), path.hasSuffix(".jsonl") else { return false }
+        let parts = path.dropFirst(root.count + 1).split(separator: "/")
+        return parts.count == 2 || (parts.count >= 4 && parts[2] == "subagents")
+    }
+
     func parseClaudeLine(
         _ data: Data, sourcePath: String, state: inout UsageSourceState, localRoot: String = homeURL().path,
         identityCache: inout [String: ParsedSkillIdentity], events: inout [ParsedUsageEvent]

@@ -1381,9 +1381,10 @@ private final class SkillUsageStore {
         var claudePaths = Set<String>()
         if options.includeClaude {
             let claudeRoot = homeURL().appendingPathComponent(".claude/projects", isDirectory: true)
+                .standardizedFileURL
             var claudeSources = discoverSources(
                 roots: [claudeRoot.path], checkpoints: checkpoints, checkpointsByIdentity: checkpointsByIdentity
-            )
+            ).filter { SkillUsageRecordDecoder.isClaudeSession($0.path, root: claudeRoot.path) }
             // A file previously visited by the Codex decoder needs its own Claude cursor.
             for index in claudeSources.indices where !claudeSources[index].fileIdentity.isEmpty {
                 claudeSources[index].fileIdentity = "claude:" + claudeSources[index].fileIdentity

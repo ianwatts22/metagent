@@ -3,6 +3,21 @@ import XCTest
 @testable import MetagentCore
 
 final class SkillUsageRecordDecoderTests: XCTestCase {
+    func testClaudeDiscoveryExcludesEvaluationAndToolOutputFiles() {
+        func accepts(_ suffix: String) -> Bool {
+            SkillUsageRecordDecoder.isClaudeSession("/projects/app/" + suffix, root: "/projects")
+        }
+        XCTAssertTrue(accepts("session.jsonl"))
+        XCTAssertTrue(SkillUsageRecordDecoder.isClaudeSession(
+            "/private/var/temp/projects/app/session.jsonl", root: "/var/temp/projects"
+        ))
+        XCTAssertTrue(accepts("session/subagents/agent-example.jsonl"))
+        XCTAssertTrue(accepts("session/subagents/workflows/run/agent-example.jsonl"))
+        XCTAssertFalse(accepts("session/evals/run/data.jsonl"))
+        XCTAssertFalse(accepts("session/tool-results/session.jsonl"))
+        XCTAssertFalse(accepts("session/evals/subagents/session.jsonl"))
+    }
+
     func testClaudeNeedsMatchingSuccessfulResultAndIgnoresMentions() throws {
         let root = try makeTemporaryRoot(prefix: "claude-usage").resolvingSymlinksInPath()
         try writeSkillFixture(at: root.appendingPathComponent(".agents/skills/demo"))
