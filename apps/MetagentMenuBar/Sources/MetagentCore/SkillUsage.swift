@@ -286,7 +286,7 @@ public extension MetagentCore {
     }
 }
 
-private let skillUsageParserVersion = 17
+private let skillUsageParserVersion = 18
 private let skillUsageLaunchCacheFormatVersion = 3
 private let skillUsageEventsTable = "skill_usage_events"
 private let skillUsageSourcesTable = "skill_usage_sources"
@@ -1512,8 +1512,8 @@ private final class SkillUsageStore {
                     }
                 }
                 try migrateSource(from: migration.oldPath, to: migration.newPath, state: state)
-                checkpoints.removeValue(forKey: migration.oldPath)
-                let checkpoint = UsageSourceCheckpoint(state: state)
+                var checkpoint = UsageSourceCheckpoint(state: state)
+                checkpoint.retainedOnly = checkpoints.removeValue(forKey: migration.oldPath)?.retainedOnly == true
                 checkpoints[migration.newPath] = checkpoint
                 sources[migration.sourceIndex].checkpoint = checkpoint
             }
@@ -1534,11 +1534,17 @@ private final class SkillUsageStore {
         }
         let resetPaths = resetIndices.map { sources[$0].path }
         if !resetPaths.isEmpty {
-            try resetSources(resetPaths)
+            try resetSources(resetPaths.filter { checkpoints[$0]?.retainedOnly != true })
             for sourceIndex in resetIndices {
                 let path = sources[sourceIndex].path
-                checkpoints.removeValue(forKey: path)
-                sources[sourceIndex].checkpoint = nil
+                if checkpoints[path]?.retainedOnly == true {
+                    var restart = UsageSourceCheckpoint(state: UsageSourceState())
+                    restart.retainedOnly = true
+                    checkpoints[path] = restart
+                } else {
+                    checkpoints.removeValue(forKey: path)
+                }
+                sources[sourceIndex].checkpoint = checkpoints[path]
             }
         }
         let startingProcessedBytes = processedBytes(for: sources)
@@ -1574,7 +1580,9 @@ private final class SkillUsageStore {
             guard filesRead < options.maxFiles, bytesRead < options.maxBytes else { break }
             if bytesRead > 0, let deadline, ContinuousClock.now >= deadline { break }
             let source = sources[sourceIndex]
-            let state = try loadSourceState(path: source.path) ?? UsageSourceState()
+            let state = (source.checkpoint?.offset ?? 0) == 0
+                ? UsageSourceState()
+                : try loadSourceState(path: source.path) ?? UsageSourceState()
             let remainingBudget = max(1, options.maxBytes - bytesRead)
             let result: FileParseResult
             do {
@@ -1603,7 +1611,8 @@ private final class SkillUsageStore {
             // Failed opens, failed seeks and incomplete first lines cannot replace history.
             guard result.state.offset > state.offset else { continue }
             invocationsAdded += try save(result: result, source: source)
-            let checkpoint = UsageSourceCheckpoint(state: result.state)
+            var checkpoint = UsageSourceCheckpoint(state: result.state)
+            checkpoint.retainedOnly = source.checkpoint?.retainedOnly == true && !result.reachedEnd
             checkpoints[source.path] = checkpoint
             sources[sourceIndex].checkpoint = checkpoint
         }
@@ -2920,6 +2929,14 @@ private final class SkillUsageStore {
     }
 
 
+    private func executeForSource(_ db: OpaquePointer?, _ sql: String, _ path: String) throws {
+        var statement: OpaquePointer?
+        try prepare(db, sql, &statement)
+        defer { sqlite3_finalize(statement) }
+        bind(statement, 1, path)
+        guard sqlite3_step(statement) == SQLITE_DONE else { throw databaseError(db, "replace retained usage") }
+    }
+
     private func save(result: FileParseResult, source: UsageSource) throws -> Int {
         var db: OpaquePointer?
         try open(&db)
@@ -2927,22 +2944,23 @@ private final class SkillUsageStore {
         try createSchema(db)
         try exec(db, "BEGIN IMMEDIATE;")
         do {
-            if source.checkpoint?.retainedOnly == true {
+            let replay = source.checkpoint?.retainedOnly == true
+            let suffix = replay ? "_replay" : ""
+            if replay && source.checkpoint?.offset == 0 {
                 for table in [skillUsageEventsTable, agentRunsTable] {
-                    var statement: OpaquePointer?
-                    try prepare(db, "DELETE FROM \(table) WHERE source_path = ?", &statement)
-                    defer { sqlite3_finalize(statement) }
-                    bind(statement, 1, source.path)
-                    guard sqlite3_step(statement) == SQLITE_DONE else {
-                        throw databaseError(db, "replace retained history")
-                    }
+                    try exec(db, """
+                        CREATE TABLE IF NOT EXISTS \(table)_replay AS SELECT * FROM \(table) WHERE 0;
+                        CREATE INDEX IF NOT EXISTS \(table)_by_source ON \(table)(source_path);
+                        CREATE INDEX IF NOT EXISTS \(table)_replay_by_source ON \(table)_replay(source_path);
+                        """)
+                    try executeForSource(db, "DELETE FROM \(table)_replay WHERE source_path = ?", source.path)
                 }
             }
             var added = 0
             for event in result.events {
                 var statement: OpaquePointer?
                 try prepare(db, """
-                INSERT OR IGNORE INTO skill_usage_events (
+                INSERT OR IGNORE INTO skill_usage_events\(suffix) (
                   event_id, skill_id, skill_name, canonical_path, scope,
                   occurred_at, session_id, turn_id, cwd, evidence,
                   invocation_kind, confidence, source_path, call_id
@@ -2972,7 +2990,7 @@ private final class SkillUsageStore {
             for run in result.runs {
                 var statement: OpaquePointer?
                 try prepare(db, """
-                INSERT OR IGNORE INTO agent_runs (
+                INSERT OR IGNORE INTO agent_runs\(suffix) (
                   run_id, session_id, turn_id, cwd, started_at, completed_at,
                   duration_ms, run_kind, source_path
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
@@ -2989,6 +3007,17 @@ private final class SkillUsageStore {
                 bind(statement, 9, run.sourcePath)
                 guard sqlite3_step(statement) == SQLITE_DONE else {
                     throw databaseError(db, "insert agent run")
+                }
+            }
+
+            // Publish the replacement and its cursor together, even across bounded slices.
+            if replay && result.reachedEnd {
+                for table in [skillUsageEventsTable, agentRunsTable] {
+                    try executeForSource(db, "DELETE FROM \(table) WHERE source_path = ?", source.path)
+                    try executeForSource(db, """
+                        INSERT OR IGNORE INTO \(table) SELECT * FROM \(table)_replay WHERE source_path = ?
+                        """, source.path)
+                    try executeForSource(db, "DELETE FROM \(table)_replay WHERE source_path = ?", source.path)
                 }
             }
 
@@ -3032,7 +3061,7 @@ private final class SkillUsageStore {
             bind(sourceStatement, 12, result.state.runSessionID)
             bind(sourceStatement, 13, result.state.runSessionStartedAt)
             bind(sourceStatement, 14, result.state.runKind)
-            sqlite3_bind_int(sourceStatement, 15, Int32(skillUsageParserVersion))
+            sqlite3_bind_int(sourceStatement, 15, replay && !result.reachedEnd ? 0 : Int32(skillUsageParserVersion))
             guard sqlite3_step(sourceStatement) == SQLITE_DONE else {
                 throw databaseError(db, "save usage cursor")
             }
@@ -3100,7 +3129,7 @@ private final class SkillUsageStore {
                session_id, cwd, turn_id, coverage_started_at, pending_events_json,
                run_session_id, run_session_started_at, run_kind
         FROM skill_usage_sources
-        WHERE path = ? AND parser_version = ?;
+        WHERE path = ? AND parser_version IN (0, ?);
         """, &statement)
         defer { sqlite3_finalize(statement) }
         bind(statement, 1, path)
@@ -3142,22 +3171,16 @@ private final class SkillUsageStore {
         try createSchema(db)
         try exec(db, "BEGIN IMMEDIATE;")
         do {
-            var eventStatement: OpaquePointer?
-            try prepare(db, "UPDATE skill_usage_events SET source_path = ? WHERE source_path = ?;", &eventStatement)
-            defer { sqlite3_finalize(eventStatement) }
-            bind(eventStatement, 1, newPath)
-            bind(eventStatement, 2, oldPath)
-            guard sqlite3_step(eventStatement) == SQLITE_DONE else {
-                throw databaseError(db, "migrate usage events")
-            }
-
-            var runStatement: OpaquePointer?
-            try prepare(db, "UPDATE agent_runs SET source_path = ? WHERE source_path = ?;", &runStatement)
-            defer { sqlite3_finalize(runStatement) }
-            bind(runStatement, 1, newPath)
-            bind(runStatement, 2, oldPath)
-            guard sqlite3_step(runStatement) == SQLITE_DONE else {
-                throw databaseError(db, "migrate agent runs")
+            for table in [skillUsageEventsTable, agentRunsTable, "skill_usage_events_replay", "agent_runs_replay"] {
+                guard try tableExists(db, table) else { continue }
+                var statement: OpaquePointer?
+                try prepare(db, "UPDATE \(table) SET source_path = ? WHERE source_path = ?", &statement)
+                defer { sqlite3_finalize(statement) }
+                bind(statement, 1, newPath)
+                bind(statement, 2, oldPath)
+                guard sqlite3_step(statement) == SQLITE_DONE else {
+                    throw databaseError(db, "migrate usage history")
+                }
             }
 
             let pendingData = try JSONEncoder().encode(state.pendingEvents)
@@ -3308,7 +3331,7 @@ private final class SkillUsageStore {
     }
 
     // Keep observations from missing sources, never their old parser cursors.
-    // A zero-version entry tracks the gap until a successful read replaces it.
+    // Version zero tracks replay progress while the original rows remain visible.
     private func retainUnavailableHistory(_ db: OpaquePointer?) throws -> Int {
         for (current, previous) in [(skillUsageEventsTable, previousSkillUsageEventsTable),
                                     (agentRunsTable, previousAgentRunsTable)] {
@@ -3330,7 +3353,12 @@ private final class SkillUsageStore {
             FROM \(previousSkillUsageSourcesTable) prior
             WHERE prior.path IN (SELECT source_path FROM skill_usage_events UNION SELECT source_path FROM agent_runs);
             """)
-        return Int(sqlite3_changes(db))
+        let retained = Int(sqlite3_changes(db))
+        try exec(db, """
+            UPDATE skill_usage_sources SET parser_version = 0, byte_offset = 0
+            WHERE byte_offset < file_size AND path IN (SELECT path FROM \(previousSkillUsageSourcesTable));
+            """)
+        return retained
     }
 
     @discardableResult
@@ -3353,6 +3381,7 @@ private final class SkillUsageStore {
             } else {
                 try dropCurrentGeneration(db)
             }
+            try exec(db, "DROP TABLE IF EXISTS skill_usage_events_replay; DROP TABLE IF EXISTS agent_runs_replay;")
             try createSchema(db)
             var statement: OpaquePointer?
             try prepare(db, """

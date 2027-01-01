@@ -230,7 +230,9 @@ and remote-only activity can be missing. Check warnings and repeat while
 `has_more` is true and the cursor advances. Counts persist across narrower
 refreshes. New Claude reads may use parent directories inside the local home
 when the traversed folders are physical and outside protected cloud storage.
-Existing cursors are preserved. Earlier skipped reads are not replayed.
+Parser 18 rechecks retained records incrementally as their sources are selected
+for refresh. A returning file replaces its retained evidence only when the full
+file has been read. Missing files cannot be reinterpreted.
 
 `metagent usage co-use [--json]` shows the top 50 pairs in the last 90 days.
 It counts each pair once per session across both direct and inferred evidence,

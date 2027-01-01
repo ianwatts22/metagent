@@ -2035,7 +2035,7 @@ final class SkillUsageTests: XCTestCase {
         XCTAssertFalse(snapshot.isBackfillComplete)
         XCTAssertTrue(snapshot.isParserUpgradeBackfill)
         XCTAssertEqual(snapshot.displayParserVersion, 13)
-        XCTAssertEqual(snapshot.targetParserVersion, 17)
+        XCTAssertEqual(snapshot.targetParserVersion, 18)
     }
 
     func testParserUpgradeRetainsMissingHistoryWithoutHidingNewActivity() throws {
@@ -2089,6 +2089,16 @@ final class SkillUsageTests: XCTestCase {
         XCTAssertEqual(absent.snapshot.scan?.retainedFilesOutsideScan, 1)
         XCTAssertEqual(absent.snapshot.totalInvocations, 3)
         try FileManager.default.moveItem(at: parked, to: missing)
+        var bounded = fixture.options
+        bounded.maxBytes = 1
+        let firstRecord = try MetagentCore.refreshSkillUsage(options: bounded)
+        XCTAssertTrue(firstRecord.hasMore)
+        XCTAssertEqual(firstRecord.snapshot.totalInvocations, 3)
+        try FileManager.default.moveItem(at: missing, to: parked)
+        let interrupted = try MetagentCore.refreshSkillUsage(options: fixture.options)
+        XCTAssertEqual(interrupted.snapshot.totalInvocations, 3)
+        XCTAssertEqual(interrupted.snapshot.scan?.retainedFilesOutsideScan, 1)
+        try FileManager.default.moveItem(at: parked, to: missing)
         let restored = try MetagentCore.refreshSkillUsage(options: fixture.options)
         XCTAssertEqual(restored.filesRead, 1)
         XCTAssertEqual(restored.snapshot.totalInvocations, 3)
@@ -2126,6 +2136,41 @@ final class SkillUsageTests: XCTestCase {
         let resumed = try MetagentCore.refreshSkillUsage(options: fixture.options)
         XCTAssertEqual(resumed.snapshot.totalInvocations, 2)
         XCTAssertEqual(resumed.snapshot.scan?.retainedFilesOutsideScan, 0)
+    }
+
+    func testRetainedHistorySwapsOnlyAfterAllReturningSlicesFinish() throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let skill = try fixture.makeSkill(at: "workspace/.agents/skills/demo", name: "demo")
+        let session = fixture.sessions.appendingPathComponent("rollout-returning.jsonl")
+        let header = fixture.line(type: "session_meta", payload: ["id": "returning", "cwd": fixture.root.path])
+        try fixture.write([header, fixture.toolCall(callID: "original", command: "cat \(skill.path)")], to: session)
+        try fixture.write(["{}"], to: fixture.sessions.appendingPathComponent("rollout-other.jsonl"))
+        _ = try MetagentCore.refreshSkillUsage(options: fixture.options)
+        try fixture.executeSQL("""
+            INSERT INTO agent_runs SELECT 'prior', 'returning', 'turn', '', '', '', 123, 'user', source_path
+            FROM skill_usage_events;
+            UPDATE skill_usage_metadata SET value = '17' WHERE key = 'parser_version';
+            """)
+        try FileManager.default.removeItem(at: session)
+        let migrated = try MetagentCore.refreshSkillUsage(options: fixture.options)
+        XCTAssertEqual(migrated.snapshot.displayParserVersion, 18)
+        XCTAssertEqual(migrated.snapshot.totalInvocations, 1)
+        try fixture.write([header, fixture.toolCall(callID: "new", command: "cat \(skill.path)"), "{}"], to: session)
+        var bounded = fixture.options
+        bounded.maxBytes = 1
+        for _ in 0..<3 {
+            let slice = try MetagentCore.refreshSkillUsage(options: bounded)
+            XCTAssertTrue(slice.hasMore)
+            XCTAssertEqual(try fixture.scalarInt("SELECT COUNT(*) FROM agent_runs"), 1)
+            XCTAssertEqual(try fixture.scalarInt("SELECT COUNT(*) FROM skill_usage_events WHERE call_id = 'original'"), 1)
+            XCTAssertEqual(slice.snapshot.totalInvocations, 1)
+        }
+        let completed = try MetagentCore.refreshSkillUsage(options: fixture.options)
+        XCTAssertFalse(completed.hasMore)
+        XCTAssertEqual(completed.snapshot.totalInvocations, 1)
+        XCTAssertEqual(try fixture.scalarInt("SELECT COUNT(*) FROM agent_runs"), 0)
+        XCTAssertEqual(try fixture.scalarInt("SELECT COUNT(*) FROM skill_usage_events WHERE call_id = 'new'"), 1)
     }
 
     func testParserUpgradeServesPreviousGenerationUntilAtomicCutover() throws {
@@ -2201,7 +2246,7 @@ final class SkillUsageTests: XCTestCase {
         XCTAssertEqual(cutover.snapshot.totalInvocations, 2)
         XCTAssertTrue(cutover.snapshot.isBackfillComplete)
         XCTAssertFalse(cutover.snapshot.isParserUpgradeBackfill)
-        XCTAssertEqual(cutover.snapshot.displayParserVersion, 17)
+        XCTAssertEqual(cutover.snapshot.displayParserVersion, 18)
         XCTAssertEqual(
             MetagentCore.loadCachedSkillUsageSnapshot(databasePath: fixture.database.path),
             cutover.snapshot
