@@ -514,7 +514,7 @@ public extension MetagentCore {
                     URL(fileURLWithPath: canonicalPath).standardizedFileURL.path
                 )
             },
-            isBackfillComplete: snapshot.isBackfillComplete,
+            isBackfillComplete: snapshot.localCoverageComplete,
             coverageStartedAt: snapshot.coverageStartedAt,
             lastUpdatedAt: snapshot.lastUpdatedAt
         )

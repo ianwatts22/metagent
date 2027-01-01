@@ -8,7 +8,10 @@ Git checkout for publication through [skills.sh](https://skills.sh).
 - Editable personal (`~/.agents/skills/<skill>`) and project
   (`<project>/.agents/skills/<skill>`) folders are canonical sources.
 - Publication is opt-in per skill. Other skills are never copied.
-- The local public checkout is generated output; changes never sync back.
+- Enabling a mirror confirms source ownership. Older mirrors pause until
+  re-enabled. A new manager claim, linked source or independent destination
+  edit blocks replacement. Review and save independent changes before moving
+  the destination aside and resuming. Changes never sync back.
 - Metagent reconciles selected skills on launch, manual refresh, and filesystem
   changes while the app is running.
 - Readiness and privacy checks run before every replacement. A blocked update

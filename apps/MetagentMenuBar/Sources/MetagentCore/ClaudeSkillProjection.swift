@@ -21,7 +21,10 @@ func planClaudeSkillProjection(
 ) throws -> ClaudeSkillProjectionPlan {
     let root = URL(fileURLWithPath: project.root)
     let lockedNames = Set(try readProjectSkillLocksValidated(root: root).keys)
-    let personalNames = Set(project.validSkills).subtracting(lockedNames)
+    let protected = project.skills.filter {
+        $0.location == "agents" && !["local", "metagent"].contains($0.manager)
+    }.map(\.name)
+    let personalNames = Set(project.validSkills).subtracting(lockedNames).subtracting(protected)
     var linkedNames: [String] = []
     var missingNames: [String] = []
     var overrideNames: [String] = []

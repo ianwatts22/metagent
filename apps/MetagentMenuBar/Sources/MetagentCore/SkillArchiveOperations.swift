@@ -283,7 +283,7 @@ extension MetagentCore {
             let projections = project.skills.filter { candidate in
                 guard candidate.name == skillName,
                       candidate.path != skill.path,
-                      !candidate.symlinkedContainer
+                      candidate.isProviderProjection
                 else { return false }
                 let candidateURL = URL(fileURLWithPath: candidate.path)
                 return isSymlink(candidateURL) && symlink(candidateURL, resolvesTo: skill)

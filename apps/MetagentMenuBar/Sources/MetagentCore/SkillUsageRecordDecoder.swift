@@ -136,12 +136,11 @@ struct SkillUsageRecordDecoder {
                 guard raw.hasPrefix("/") || raw.hasPrefix("~/") || cwd.hasPrefix("/") else { continue }
                 let expanded = raw.hasPrefix("~/") ? localRoot + raw.dropFirst() : raw
                 let absolute = expanded.hasPrefix("/") ? expanded : cwd + "/" + expanded
-                guard absolute.hasPrefix(localRoot + "/"), !absolute.contains("/../"),
-                      !absolute.contains("/Library/CloudStorage/"), !absolute.utf8.contains(0),
-                      absolute.contains("/skills/") else { continue }
-                let path = resolve(path: absolute, cwd: cwd)
-                guard path.hasPrefix(URL(fileURLWithPath: localRoot, isDirectory: true).standardizedFileURL.path + "/"),
-                      !path.contains("/Library/CloudStorage/"),
+                guard let candidate = Self.localClaudePath(absolute, root: localRoot) else { continue }
+                let path = resolve(path: candidate, cwd: cwd)
+                let boundary = URL(fileURLWithPath: localRoot, isDirectory: true).standardizedFileURL.path
+                guard path.hasPrefix(boundary + "/"), path.contains("/skills/"),
+                      !path.lowercased().contains("/library/cloudstorage/"),
                       FileManager.default.isReadableFile(atPath: path) else { continue }
                 var info = stat()
                 guard stat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { continue }
@@ -788,6 +787,29 @@ struct SkillUsageRecordDecoder {
         }
     }
 
+    // A historical "link/.." cannot be safely reduced to its lexical parent.
+    static func localClaudePath(_ absolute: String, root: String) -> String? {
+        guard absolute.hasPrefix(root + "/"), !absolute.utf8.contains(0) else { return nil }
+        let parts = absolute.dropFirst(root.count + 1).split(separator: "/").filter { $0 != "." }
+        var stack: [Substring] = []
+        let lastParent = parts.lastIndex(of: "..")
+        for (index, part) in parts.enumerated() {
+            if part == ".." {
+                guard stack.popLast() != nil else { return nil }
+                continue
+            }
+            if stack.last?.lowercased() == "library", part.lowercased() == "cloudstorage" { return nil }
+            stack.append(part)
+            if let lastParent, index < lastParent {
+                var info = stat()
+                guard lstat(root + "/" + stack.joined(separator: "/"), &info) == 0,
+                      info.st_mode & S_IFMT == S_IFDIR else { return nil }
+            }
+        }
+        let path = root + "/" + stack.joined(separator: "/")
+        return path.contains("/skills/") ? path : nil
+    }
+
     private func resolve(path: String, cwd: String) -> String {
         let expanded: String
         if path.hasPrefix("~/") {
@@ -814,7 +836,7 @@ struct SkillUsageRecordDecoder {
         let folderName = directory.lastPathComponent
         let frontmatterName = readSkillName(url) ?? folderName
 
-        if components.contains(".system") {
+        if directory.path.contains("/.codex/skills/.system/") {
             return ParsedSkillIdentity(
                 id: "system:\(frontmatterName)",
                 name: frontmatterName,

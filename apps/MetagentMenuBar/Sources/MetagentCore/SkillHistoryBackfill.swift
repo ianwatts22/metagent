@@ -94,10 +94,12 @@ public extension MetagentCore {
         }
         var warnings: [String] = []
         let usageSnapshot = MetagentCore.loadSkillUsageSnapshot(databasePath: usageDatabasePath)
-        let usageIndexIsComplete = usageSnapshot?.isBackfillComplete == true
+        var usageIndexIsComplete = usageSnapshot?.isBackfillComplete == true
+            && (usageSnapshot?.localCoverageComplete == true || usageSnapshot?.scan?.customRoots == true
+                && usageSnapshot?.scan?.status == "limited")
         if !usageIndexIsComplete {
             warnings.append(
-                "Usage history is still indexing. Reconstructed usage may be partial, and the backfill will retry after indexing completes."
+                "Usage coverage is incomplete. Reconstructed activity is provisional until the local scan finishes."
             )
         }
         func markBackfillComplete() throws {
@@ -139,6 +141,7 @@ public extension MetagentCore {
                 calendar: calendar
             )
         } catch {
+            usageIndexIsComplete = false
             warnings.append("usage history unavailable: \(error.localizedDescription)")
         }
         let usageCoverageStartsAt = dayCounts.map(\.day).min()

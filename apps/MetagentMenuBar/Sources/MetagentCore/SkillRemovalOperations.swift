@@ -12,7 +12,9 @@ extension MetagentCore {
         skill: SkillInventoryItem,
         variants: [SkillInventoryItem]
     ) -> SkillRemovalTarget? {
-        if let agentsVariant = variants.first(where: { $0.location == "agents" }),
+        guard skill.scope != "system", skill.location != "synced" else { return nil }
+        let matching = variants.filter { $0.canonicalPath == skill.canonicalPath }
+        if let agentsVariant = matching.first(where: { $0.location == "agents" }),
            agentsVariant.representation == "canonical",
            ["local", "dotagents", "skills-cli"].contains(agentsVariant.manager)
         {
@@ -21,8 +23,8 @@ extension MetagentCore {
         if skill.manager == "codex-plugin", skill.authority.contains("@") {
             return .codexPlugin(pluginID: skill.authority)
         }
-        if let standaloneVariant = variants.first(where: { variant in
-            ["codex", "claude"].contains(variant.manager)
+        if let standaloneVariant = matching.first(where: { variant in
+            ["codex", "claude"].contains(variant.location) && ["unknown", "codex", "claude"].contains(variant.manager)
                 && variant.representation == "canonical"
                 && canUninstallStandaloneSkill(
                     projectRoot: projectRoot,
@@ -330,6 +332,11 @@ func readProjectSkillLocks(root: URL) -> [String: SkillLockEntry] {
 
 func readProjectSkillLocksValidated(root: URL) throws -> [String: SkillLockEntry] {
     let path = projectSkillLockPath(root)
+    guard !isSymlink(path) else {
+        throw NSError(domain: "MetagentSkillsCLI", code: 2, userInfo: [
+            NSLocalizedDescriptionKey: "Could not verify linked Skills CLI lock at \(path.path)"
+        ])
+    }
     guard fileManager.fileExists(atPath: path.path) else { return [:] }
     do {
         let data = try Data(contentsOf: path)
@@ -555,8 +562,10 @@ func standaloneSkillRemovalTarget(
     let root = URL(fileURLWithPath: projectRoot).standardizedFileURL
     let skill = URL(fileURLWithPath: skillPath).standardizedFileURL
     guard root.resolvingSymlinksInPath().standardizedFileURL.path == root.path,
-          !isSymlink(skill),
+          !isProtectedSkillLocation(root), !isSymlink(skill),
           !skill.pathComponents.contains(".system"),
+          recognizedExternalSkillEvidence(name: skillName, path: skill) == nil,
+          let locks = try? readProjectSkillLocksValidated(root: root), locks[skillName] == nil,
           skill.lastPathComponent == skillName,
           isRegularOrSymlinkedFile(skill.appendingPathComponent("SKILL.md"))
     else { return nil }
@@ -588,7 +597,7 @@ func partitionSameNameSkills(
               !candidate.symlinkedContainer
         else { continue }
         let url = URL(fileURLWithPath: candidate.path)
-        if isSymlink(url), symlink(url, resolvesTo: skillURL) {
+        if candidate.isProviderProjection, isSymlink(url), symlink(url, resolvesTo: skillURL) {
             projections.append(candidate)
         } else {
             retained.append(candidate)

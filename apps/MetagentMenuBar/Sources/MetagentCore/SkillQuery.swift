@@ -337,6 +337,8 @@ public struct SkillDetailMetadataEntry: Codable, Equatable, Sendable {
 public struct SkillDetailProvenance: Codable, Equatable, Sendable {
     public let manager: String
     public let authority: String
+    public let editGuidance: String
+    public let writable: Bool
     public let mutability: String
     public let representation: String
     public let source: String?
@@ -346,6 +348,8 @@ public struct SkillDetailProvenance: Codable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case manager
         case authority
+        case editGuidance = "edit_guidance"
+        case writable
         case mutability
         case representation
         case source
@@ -383,6 +387,8 @@ public struct SkillDetailUsage: Codable, Equatable, Sendable {
     public let invocations7d: Int
     public let invocations30d: Int
     public let distinctThreads: Int
+    public let directInvocations: Int
+    public let inferredInvocations: Int
     public let firstUsedAt: String?
     public let lastUsedAt: String?
 
@@ -391,6 +397,8 @@ public struct SkillDetailUsage: Codable, Equatable, Sendable {
         case invocations7d = "invocations_7d"
         case invocations30d = "invocations_30d"
         case distinctThreads = "distinct_threads"
+        case directInvocations = "direct_invocations"
+        case inferredInvocations = "inferred_invocations"
         case firstUsedAt = "first_used_at"
         case lastUsedAt = "last_used_at"
     }
@@ -413,6 +421,7 @@ public struct SkillDetail: Codable, Equatable, Sendable {
     public let provenance: SkillDetailProvenance?
     public let size: SkillDetailSize?
     public let scriptInventory: SkillScriptInventory
+    public let usageCoverage: String
     public let usage: SkillDetailUsage?
     public let score: Int?
     public let grade: String?
@@ -432,6 +441,7 @@ public struct SkillDetail: Codable, Equatable, Sendable {
         case provenance
         case size
         case scriptInventory = "script_inventory"
+        case usageCoverage = "usage_coverage"
         case usage
         case score
         case grade
@@ -507,7 +517,8 @@ extension MetagentCore {
             let flattened = (report?.projects ?? []).flatMap { project in
                 project.skills.map { (project.root, $0) }
             }
-            if let hit = flattened.first(where: { skillDirectoriesMatch($0.1, directory) }) {
+            if let hit = flattened.first(where: { $0.1.path == directory.path })
+                ?? flattened.first(where: { skillDirectoriesMatch($0.1, directory) }) {
                 projectRoot = hit.0
                 match = hit.1
                 variants = flattened.map(\.1).filter { $0.name == hit.1.name }
@@ -523,7 +534,7 @@ extension MetagentCore {
                 $0,
                 variants: variants.isEmpty ? [$0] : variants,
                 usage: summary,
-                usageCoverageComplete: usageSnapshot.isBackfillComplete,
+                usageCoverageComplete: usageSnapshot.localCoverageComplete,
                 now: now
             )
         }
@@ -550,6 +561,8 @@ extension MetagentCore {
                 SkillDetailProvenance(
                     manager: $0.manager,
                     authority: $0.authority,
+                    editGuidance: $0.editGuidance,
+                    writable: fileManager.isWritableFile(atPath: $0.path + "/SKILL.md"),
                     mutability: $0.mutability,
                     representation: $0.representation,
                     source: $0.source,
@@ -571,12 +584,15 @@ extension MetagentCore {
                 )
             },
             scriptInventory: match?.scriptInventory ?? scanSkillScripts(in: directory),
+            usageCoverage: usageSnapshot.coverageNote,
             usage: summary.map {
                 SkillDetailUsage(
                     totalInvocations: $0.totalInvocations,
                     invocations7d: $0.invocations7d,
                     invocations30d: $0.invocations30d,
                     distinctThreads: $0.distinctThreads,
+                    directInvocations: $0.directInvocations,
+                    inferredInvocations: $0.inferredInvocations,
                     firstUsedAt: $0.firstUsedAt,
                     lastUsedAt: $0.lastUsedAt
                 )
@@ -638,13 +654,13 @@ extension MetagentCore {
                         entry.skill,
                         variants: variantsByName[entry.skill.name] ?? [entry.skill],
                         usage: summary,
-                        usageCoverageComplete: usage.isBackfillComplete,
+                        usageCoverageComplete: usage.localCoverageComplete,
                         now: now
                     )
                 )
             }
 
-        let filtered = scored.filter { matchesSkillQueryFilters($0, options: options, now: now) }
+        let filtered = options.unusedOnly && !usage.localCoverageComplete ? [] : scored.filter { matchesSkillQueryFilters($0, options: options, now: now) }
         let sorted = sortedSkillQueryResults(filtered, options: options)
 
         let offset = try skillQueryOffset(options: options, scope: scope)
@@ -668,7 +684,8 @@ extension MetagentCore {
             nextCursor: nextCursor,
             includesDescriptions: options.includeDescriptions,
             includesProjections: options.includeProjections,
-            warnings: warnings
+            warnings: warnings + [usage.coverageNote] + (options.unusedOnly && !usage.localCoverageComplete
+                ? ["Quiet skills withheld until an extended local scan is current."] : [])
         )
     }
 
@@ -921,7 +938,7 @@ struct SkillUsageIndex {
             values.map(\.1).max { $0.totalInvocations < $1.totalInvocations }
         }
         byIdentity = Dictionary(
-            grouping: snapshot.summaries,
+            grouping: snapshot.summaries.filter { $0.canonicalPath?.isEmpty != false },
             by: { "\($0.skillName):\($0.scope)" }
         ).compactMapValues { values in
             values.max { $0.totalInvocations < $1.totalInvocations }

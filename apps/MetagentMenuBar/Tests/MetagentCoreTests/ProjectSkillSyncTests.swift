@@ -25,6 +25,10 @@ final class ProjectSkillSyncTests: XCTestCase {
 
         let report = try MetagentCore.applyProjectSkillSync(plan)
         XCTAssertEqual(report.copiedNames, ["chosen"])
+        let copy = try XCTUnwrap(try readProjectSkills(root: fixture.project).skills.first)
+        XCTAssertEqual(copy.manager, "metagent")
+        XCTAssertEqual(copy.source, "~/.agents/skills/chosen")
+        XCTAssertThrowsError(try MetagentCore.replacePersonalPathsWithTilde(at: copy.path, ownershipConfirmed: true))
         XCTAssertEqual(try Data(contentsOf: fixture.destination("chosen/assets/icon.bin")), icon)
         XCTAssertEqual(try Data(contentsOf: fixture.destination("chosen/scripts/run.sh")), try Data(contentsOf: script))
         XCTAssertEqual((try FileManager.default.attributesOfItem(atPath: fixture.destination("chosen/scripts/run.sh").path)[.posixPermissions] as? NSNumber)?.intValue, 0o755)

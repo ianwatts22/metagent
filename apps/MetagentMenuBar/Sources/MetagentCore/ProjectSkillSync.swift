@@ -151,7 +151,7 @@ extension MetagentCore {
         let global = try projectSyncRoot(globalSkillsRoot)
         let projectIdentity = try projectSyncIdentity(project)
         let globalIdentity = try projectSyncIdentity(global)
-        guard project != global, !global.path.hasPrefix(project.path + "/"),
+        guard !isProtectedSkillLocation(project), project != global, !global.path.hasPrefix(project.path + "/"),
               !project.path.hasPrefix(global.path + "/") else {
             throw projectSyncError("The project and global skills collection must be separate folders.")
         }
@@ -197,6 +197,9 @@ extension MetagentCore {
                     throw projectSyncError("This project skill belongs to another manager. Update it through that manager.")
                 }
                 if fileManager.fileExists(atPath: destination.path) {
+                    guard recognizedExternalSkillEvidence(name: name, path: destination) == nil else {
+                        throw projectSyncError("This copy has an installer marker. Review it with its manager.")
+                    }
                     let existing = try projectSyncBundle(at: destination, screening: false)
                     destinationBundle = existing
                     guard let owned = manifest.skills[name], owned.collection == collection,
@@ -263,6 +266,12 @@ private func projectSyncDirectoryDestination(_ path: URL, under root: URL) throw
             || (try? path.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else {
         throw projectSyncError("The project skills path is linked or is not a directory. Nothing was copied.")
     }
+}
+
+func projectSkillSources(_ root: URL) throws -> [String: ProjectSkillSyncCollection] {
+    let manifest = root.appendingPathComponent(".agents").appendingPathComponent(projectSyncManifestName)
+    guard fileManager.fileExists(atPath: manifest.path) || isSymlink(manifest) else { return [:] }
+    return try projectSyncManifest(at: manifest, under: root).0.skills.mapValues(\.collection)
 }
 
 private func projectSyncManifest(at path: URL, under root: URL) throws -> (ProjectSkillSyncManifest, String?) {

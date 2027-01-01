@@ -545,7 +545,7 @@ final class SkillQueryTests: XCTestCase {
         XCTAssertEqual(detail.scope, "project")
         XCTAssertEqual(detail.locationLabel, ".agents")
         XCTAssertEqual(detail.provenance?.representation, "canonical")
-        XCTAssertEqual(detail.provenance?.mutability, "editable")
+        XCTAssertEqual(detail.provenance?.mutability, "review")
         XCTAssertNotNil(detail.score)
         XCTAssertNotNil(detail.grade)
         XCTAssertGreaterThan(detail.size?.characterCount ?? 0, 0)
@@ -660,7 +660,8 @@ final class SkillQueryTests: XCTestCase {
             displayParserVersion: 1,
             targetParserVersion: 1,
             coverageStartedAt: "2026-01-01T00:00:00Z",
-            lastUpdatedAt: "2026-07-01T00:00:00Z"
+            lastUpdatedAt: "2026-07-01T00:00:00Z",
+            scan: .completeFixture
         )
     }
 }

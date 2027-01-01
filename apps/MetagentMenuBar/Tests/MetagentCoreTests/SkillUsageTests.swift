@@ -16,6 +16,53 @@ final class SkillUsageTests: XCTestCase {
         super.tearDown()
     }
 
+    func testNarrowRefreshRetainsEvidenceButReportsMissingScope() throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let second = fixture.root.appendingPathComponent("extra")
+        try FileManager.default.createDirectory(at: second, withIntermediateDirectories: true)
+        for directory in [fixture.sessions, second] {
+            try fixture.write([fixture.line(type: "session_meta", payload: ["id": directory.lastPathComponent])],
+                              to: directory.appendingPathComponent("rollout-test.jsonl"))
+        }
+        var options = fixture.options
+        options.sessionRoots.append(second.path)
+        let extended = try MetagentCore.refreshSkillUsage(options: options)
+        XCTAssertEqual(extended.snapshot.totalFiles, 2)
+        let narrow = try MetagentCore.refreshSkillUsage(options: fixture.options).snapshot
+        XCTAssertTrue(narrow.isBackfillComplete)
+        XCTAssertFalse(narrow.localCoverageComplete)
+        XCTAssertEqual(narrow.scan?.retainedFilesOutsideScan, 1)
+        XCTAssertEqual(narrow.scan?.status, "partial")
+        options.sessionRoots.append(fixture.root.appendingPathComponent("gone").path)
+        let missing = try MetagentCore.refreshSkillUsage(options: options)
+        XCTAssertEqual(missing.snapshot.scan?.missingRootCount, 1)
+        XCTAssertEqual(try MetagentCore.readSkillUsageSnapshot(databasePath: fixture.database.path).scan, missing.snapshot.scan)
+        try fixture.executeSQL("UPDATE skill_usage_metadata SET value = '2000-01-01T00:00:00Z' WHERE key = 'checked_at'")
+        XCTAssertEqual(try MetagentCore.readSkillUsageSnapshot(databasePath: fixture.database.path).scan?.status, "stale")
+    }
+
+    func testCoUseDeduplicatesSessionsAndSeparatesEvidenceAndPaths() throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        _ = try MetagentCore.refreshSkillUsage(options: fixture.options)
+        for index in 0..<13 {
+            let session = index < 3 ? "example" : "broad"
+            let path = index < 2 ? 0 : index
+            try fixture.executeSQL("""
+            INSERT INTO skill_usage_events VALUES ('event\(index)','demo','demo','/fixture/\(path)','project',
+                datetime('now'),'\(session)','turn','','\(index == 0 ? "claude_skill" : "shell")','','','','')
+            """)
+        }
+        let result = try MetagentCore.skillCoUse(databasePath: fixture.database.path)
+        XCTAssertEqual(result.excludedBroadSessions, 1)
+        XCTAssertEqual(result.pairs, [.init(first: "path:/fixture/0", second: "path:/fixture/2", sessions: 1)])
+        let summary = try XCTUnwrap(MetagentCore.readSkillUsageSnapshot(databasePath: fixture.database.path).summaries.first)
+        XCTAssertEqual(summary.directInvocations, 1)
+        XCTAssertEqual(summary.inferredInvocations, 1)
+        XCTAssertEqual(summary.distinctThreads, 1)
+    }
+
     func testArchiveReadsOnlyCompleteStreamsAndLeavesSourceIntact() throws {
         let candidates = ["/opt/homebrew/bin/zstd", "/usr/local/bin/zstd", "/usr/bin/zstd"]
         guard let zstd = candidates.first(where: FileManager.default.isExecutableFile(atPath:)) else {
@@ -1796,6 +1843,8 @@ final class SkillUsageTests: XCTestCase {
             maxBytes: 1_024 * 1_024,
             maxFiles: 20
         ))
+        XCTAssertEqual(resumed.snapshot.scan?.skippedRecords, true)
+        XCTAssertEqual(resumed.snapshot.scan?.status, "partial")
         XCTAssertEqual(resumed.snapshot.totalInvocations, 1)
         XCTAssertTrue(resumed.snapshot.isBackfillComplete)
     }

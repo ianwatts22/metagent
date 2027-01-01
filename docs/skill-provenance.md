@@ -6,8 +6,8 @@ Every inventory entry carries these independent fields:
 
 - `scope`: `global`, `project`, `plugin`, or `system`
 - `manager`: `local`, `skills-cli`, `codex`, `codex-plugin`, or an external manager
-- `authority`: the known package/plugin authority, or `unknown`
-- `mutability`: `editable` or `managed-read-only`
+- `authority`: the recorded owner, a reason for review, or `unknown`
+- `mutability`: `review` for uncertain sources or `managed-read-only` for protected copies
 - `representation`: `canonical`, `projection`, or `versioned-cache`
 - `canonical_path`: the symlink-resolved identity used to recognize projections
 
@@ -20,9 +20,24 @@ Metagent reads exactly one skills CLI lock per scope:
 
 The locks are not merged. A root-level global `skills-lock.json` or nested project `.agents/.skill-lock.json` is legacy state; Doctor reports it for review instead of silently treating it as ownership evidence.
 
-An `.agents/skills` bundle found in the applicable lock is `skills-cli` managed and read-only. An unlocked physical bundle is `local` managed and editable, but its upstream remains unknown. `local` means “no active installer evidence,” not “confirmed authored by this user.” Ordinary Git tracking records where files are versioned; it does not prove where a skill originally came from and is therefore not an upstream source.
+An applicable lock establishes Skills CLI management. A project sync manifest
+identifies the selected global collection. Installer markers and bundle signatures
+can identify app-owned copies even when Git tracks them. Conflicting claims or
+unreadable ownership records require review. An unlocked bundle can have an
+upstream that disappeared from the current lock. Git tracking and write access
+alone cannot establish authorship.
 
-Physical `.codex/skills/.system` bundles are Codex system skills. Other physical `.codex/skills` bundles are Codex-installed. Symlinks into `.agents/skills` inherit the canonical bundle's manager and authority and are represented as projections.
+Use `metagent skills show PATH --no-body --json` to check the matched location,
+writability and edit guidance. Review installer scripts and Git history before
+confirming ownership. The document, icon and portable-path writers require that
+confirmation and recheck the physical source, including the destination name of
+a rename. Only direct, unmanaged `.agents/skills` sources qualify. Put exceptions
+for installed packages in the owning `AGENTS.md`.
+
+The Codex system directory and synchronized profile trees are managed. Other
+physical Codex and Claude skills with no installer evidence require review.
+A provider folder by itself says nothing about an update schedule. Projections
+remain read-only and point back to their resolved source.
 
 Dotagents ownership requires a declaration whose source is distinct from the
 installed skill path. Dotagents may adopt an orphan skill by writing a
@@ -73,7 +88,7 @@ If Skills CLI retains the shared canonical bundle for another detected app,
 Metagent completes the selected bundle's removal into recovery and updates only
 its lock entry. It does not broaden the manager call to other providers.
 
-Codex system, Codex-installed, and plugin-cache skills remain read-only and cannot be removed through Metagent.
+System and synced skills stay protected. Plugin removal goes through the plugin manager. Standalone bundles retain explicit recovery-based removal.
 
 ## Archiving
 

@@ -83,7 +83,8 @@ extension MetagentCore {
         expectedRawText: String,
         name: String,
         description: String,
-        bodyMarkdown: String
+        bodyMarkdown: String,
+        ownershipConfirmed: Bool = false
     ) throws -> SkillDocument {
         let directory = URL(fileURLWithPath: skillDirectoryPath).standardizedFileURL
         let path = directory.appendingPathComponent("SKILL.md")
@@ -155,6 +156,7 @@ extension MetagentCore {
             .deletingLastPathComponent()
             .appendingPathComponent(cleanName, isDirectory: true)
             .standardizedFileURL
+        try requireLocalSkill(directory, rename: cleanName, confirmed: ownershipConfirmed)
         guard targetDirectory.path != directory.path else {
             try (updated + "\n").write(to: path, atomically: true, encoding: .utf8)
             return try loadSkillDocument(at: directory.path)
@@ -236,10 +238,11 @@ extension MetagentCore {
     }
 
     public static func replacePersonalPathsWithTilde(
-        at skillDirectoryPath: String
+        at skillDirectoryPath: String, ownershipConfirmed: Bool = false
     ) throws -> SkillPortablePathUpdateReport {
         let directory = try editableCanonicalSkillDirectory(at: skillDirectoryPath)
         let home = FileManager.default.homeDirectoryForCurrentUser.path
+        try requireLocalSkill(directory, confirmed: ownershipConfirmed)
         let candidates = portablePathFiles(in: directory).filter {
             $0.finding.canReplaceAutomatically
         }
@@ -405,7 +408,7 @@ private func skillProjectionLinks(resolvingTo directory: URL) -> [SkillProjectio
             .appendingPathComponent(container)
             .appendingPathComponent("skills")
             .appendingPathComponent(directory.lastPathComponent)
-        guard candidate.path != directory.path,
+        guard candidate.path != directory.path, !hasSymlinkedAncestor(of: candidate, below: projectRoot),
               (try? candidate.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true,
               candidate.resolvingSymlinksInPath().standardizedFileURL.path == directory.path,
               let destination = try? FileManager.default.destinationOfSymbolicLink(atPath: candidate.path)

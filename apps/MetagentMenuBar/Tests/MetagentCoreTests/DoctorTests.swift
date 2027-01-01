@@ -3,6 +3,26 @@ import XCTest
 @testable import MetagentCore
 
 final class DoctorTests: XCTestCase {
+    func testRepairPreservesSystemAndInstallerProjections() throws {
+        let root = try makeTemporaryRoot(prefix: "metagent-managed-projections")
+        let local = root.appendingPathComponent(".agents/skills/demo")
+        try writeSkillFixture(at: local)
+        let installed = root.appendingPathComponent(".agents/skills/managed")
+        try writeSkillFixture(at: installed, name: "managed")
+        try "{}".write(to: installed.appendingPathComponent(".ardia-skill"), atomically: true, encoding: .utf8)
+        let provider = root.appendingPathComponent(".codex/skills")
+        let system = provider.appendingPathComponent(".system/demo")
+        try FileManager.default.createDirectory(at: system.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: system, withDestinationURL: local)
+        let link = provider.appendingPathComponent("managed")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: installed)
+        let project = try readProjectSkills(root: root)
+        _ = try repairProjectProjection(project, apply: true)
+        XCTAssertTrue(isSymlink(system))
+        XCTAssertTrue(isSymlink(link))
+        XCTAssertFalse(isSymlink(root.appendingPathComponent(".claude/skills/managed")))
+    }
+
     func testProjectionRepairRemovesOnlyObsoleteCodexSymlinks() throws {
         let root = try makeTemporaryRoot(prefix: "metagent-doctor-tests")
         let skill = root.appendingPathComponent(".agents/skills/demo")

@@ -68,6 +68,16 @@ final class SkillUsageRecordDecoderTests: XCTestCase {
         ])
         XCTAssertEqual(events.last?.cwd, nested.path)
         XCTAssertEqual(events.last?.skill.canonicalPath, nested.appendingPathComponent(".agents/skills/demo").path)
+        try parse("assistant", [
+            ["type": "tool_use", "name": "Bash", "id": "parent",
+             "input": ["command": "cd 'nested project' && cat ../" + path]],
+            ["type": "tool_use", "name": "Read", "id": "escape", "input": ["file_path": "../" + path]],
+            ["type": "tool_use", "name": "Read", "id": "link", "input": ["file_path": ".claude/../" + path]],
+            ["type": "tool_use", "name": "Read", "id": "protected", "input": ["file_path": "Library/CloudStorage/../../" + path]]
+        ])
+        XCTAssertEqual(Set(state.pendingEvents.keys), ["parent"])
+        try parse("user", [["type": "tool_result", "tool_use_id": "parent", "content": "name: demo"]])
+        XCTAssertEqual(events.last?.skill.canonicalPath, root.appendingPathComponent(".agents/skills/demo").path)
         try writeSkillFixture(at: root.appendingPathComponent(".agents/skills/other"), name: "demo")
         try parse("assistant", [
             ["type": "tool_use", "name": "Bash", "id": "pair",
