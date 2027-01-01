@@ -1558,6 +1558,9 @@ private final class SkillUsageStore {
         var bytesRead: Int64 = 0
         var invocationsAdded = 0
         var warnings = missingRoots.map { "Missing or unreadable session root: \($0)" }
+        if sources.contains(where: { $0.size == 0 && $0.checkpoint?.retainedOnly == true }) {
+            warnings.append("An empty session still has retained history.")
+        }
         if discoveryFailed {
             warnings.append("Some session folders could not be inspected.")
             UsageSourceCatalogCache.shared.invalidate(databasePath: path.path)
@@ -1592,16 +1595,17 @@ private final class SkillUsageStore {
                 // Failed inputs have no cursor. Let older valid sources use the slice.
                 continue
             }
-            let added = try save(result: result, source: source)
-            let checkpoint = UsageSourceCheckpoint(state: result.state)
-            checkpoints[source.path] = checkpoint
-            sources[sourceIndex].checkpoint = checkpoint
             filesRead += 1
             bytesRead += result.bytesRead
-            invocationsAdded += added
             if let warning = result.warning {
                 warnings.append(warning)
             }
+            // Failed opens, failed seeks and incomplete first lines cannot replace history.
+            guard result.state.offset > state.offset else { continue }
+            invocationsAdded += try save(result: result, source: source)
+            let checkpoint = UsageSourceCheckpoint(state: result.state)
+            checkpoints[source.path] = checkpoint
+            sources[sourceIndex].checkpoint = checkpoint
         }
 
         let progress = progress(for: sources)
