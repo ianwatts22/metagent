@@ -7,11 +7,11 @@ import SwiftUI
 /// expensive row build when its visible inputs are unchanged.
 struct SkillTableUsageSignature: Sendable, Equatable {
     let summaries: [SkillUsageSummary]
-    let isBackfillComplete: Bool
+    let localCoverageComplete: Bool
 
     init(_ snapshot: SkillUsageSnapshot) {
         summaries = snapshot.summaries
-        isBackfillComplete = snapshot.isBackfillComplete
+        localCoverageComplete = snapshot.localCoverageComplete
     }
 }
 
@@ -123,7 +123,7 @@ final class SkillTableRowStore: ObservableObject {
         let usageRows = UsageSkillRow.rows(
             projects: inputs.projects,
             summaries: inputs.usage.summaries,
-            isBackfillComplete: inputs.usage.isBackfillComplete,
+            isBackfillComplete: inputs.usage.localCoverageComplete,
             canonicalizer: &canonicalizer
         )
 
@@ -133,7 +133,7 @@ final class SkillTableRowStore: ObservableObject {
             usageRows: usageRows,
             projectRoots: inputs.projects.map(\.root),
             pluginInventoryAvailable: inputs.pluginInventoryAvailable,
-            isBackfillComplete: inputs.usage.isBackfillComplete,
+            isBackfillComplete: inputs.usage.localCoverageComplete,
             overlaps: overlaps,
             canonicalizer: &canonicalizer
         )

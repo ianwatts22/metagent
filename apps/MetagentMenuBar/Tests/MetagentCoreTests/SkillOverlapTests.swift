@@ -648,7 +648,7 @@ final class SkillOverlapTests: XCTestCase {
     }
 
     func testSkillDocumentUpdatePreservesOtherMetadataAndMarkdownLines() throws {
-        let root = try fixtureRoot("editor")
+        let root = try fixtureRoot("editor").appendingPathComponent(".agents/skills")
         let skill = root.appendingPathComponent("demo")
         try FileManager.default.createDirectory(at: skill, withIntermediateDirectories: true)
         try """
@@ -671,7 +671,7 @@ final class SkillOverlapTests: XCTestCase {
             expectedRawText: original.rawText,
             name: "demo-renamed",
             description: "First line.\nSecond line.",
-            bodyMarkdown: "# New heading\n\n- First\n- Second"
+            bodyMarkdown: "# New heading\n\n- First\n- Second", ownershipConfirmed: true
         )
 
         XCTAssertEqual(updated.name, "demo-renamed")
@@ -688,7 +688,7 @@ final class SkillOverlapTests: XCTestCase {
     }
 
     func testSkillDocumentRoundTripsQuotedYAMLScalars() throws {
-        let root = try fixtureRoot("quoted-editor")
+        let root = try fixtureRoot("quoted-editor").appendingPathComponent(".agents/skills")
         let skill = root.appendingPathComponent("demo")
         try FileManager.default.createDirectory(at: skill, withIntermediateDirectories: true)
         try """
@@ -714,7 +714,7 @@ final class SkillOverlapTests: XCTestCase {
             expectedRawText: original.rawText,
             name: original.name,
             description: original.description ?? "",
-            bodyMarkdown: "Updated body."
+            bodyMarkdown: "Updated body.", ownershipConfirmed: true
         )
 
         XCTAssertEqual(updated.name, original.name)
@@ -753,7 +753,7 @@ final class SkillOverlapTests: XCTestCase {
             expectedRawText: original.rawText,
             name: "renamed-demo",
             description: original.description ?? "",
-            bodyMarkdown: original.bodyMarkdown
+            bodyMarkdown: original.bodyMarkdown, ownershipConfirmed: true
         )
 
         let renamedSkill = root.appendingPathComponent(".agents/skills/renamed-demo")
@@ -767,7 +767,7 @@ final class SkillOverlapTests: XCTestCase {
     }
 
     func testSkillDocumentSupportsCaseOnlyDirectoryRename() throws {
-        let root = try fixtureRoot("case-only-rename")
+        let root = try fixtureRoot("case-only-rename").appendingPathComponent(".agents/skills")
         let skill = root.appendingPathComponent("Demo")
         try FileManager.default.createDirectory(at: skill, withIntermediateDirectories: true)
         try """
@@ -785,7 +785,7 @@ final class SkillOverlapTests: XCTestCase {
             expectedRawText: original.rawText,
             name: "demo",
             description: original.description ?? "",
-            bodyMarkdown: original.bodyMarkdown
+            bodyMarkdown: original.bodyMarkdown, ownershipConfirmed: true
         )
 
         XCTAssertEqual(updated.name, "demo")
@@ -797,7 +797,7 @@ final class SkillOverlapTests: XCTestCase {
     }
 
     func testPortablePathScanOnlyAutomaticallyChangesDocumentation() throws {
-        let root = try fixtureRoot("portable-paths")
+        let root = try fixtureRoot("portable-paths").appendingPathComponent(".agents/skills")
         let skill = root.appendingPathComponent("demo")
         let references = skill.appendingPathComponent("references")
         let scripts = skill.appendingPathComponent("scripts")
@@ -821,7 +821,7 @@ final class SkillOverlapTests: XCTestCase {
         XCTAssertEqual(scan.replaceableOccurrenceCount, 5)
         XCTAssertEqual(scan.reviewOccurrenceCount, 1)
 
-        let report = try MetagentCore.replacePersonalPathsWithTilde(at: skill.path)
+        let report = try MetagentCore.replacePersonalPathsWithTilde(at: skill.path, ownershipConfirmed: true)
         XCTAssertEqual(report.replacedOccurrenceCount, 5)
         XCTAssertTrue(try String(
             contentsOf: skill.appendingPathComponent("SKILL.md"),
@@ -864,7 +864,7 @@ final class SkillOverlapTests: XCTestCase {
     }
 
     func testSkillDocumentRenameRejectsExistingFolder() throws {
-        let root = try fixtureRoot("editor-collision")
+        let root = try fixtureRoot("editor-collision").appendingPathComponent(".agents/skills")
         let skill = try writeSkill(root: root, relativePath: "demo", body: "Original.")
         _ = try writeSkill(root: root, relativePath: "taken", body: "Existing.")
         let original = try MetagentCore.loadSkillDocument(at: skill.path)
@@ -874,7 +874,7 @@ final class SkillOverlapTests: XCTestCase {
             expectedRawText: original.rawText,
             name: "taken",
             description: original.description ?? "",
-            bodyMarkdown: original.bodyMarkdown
+            bodyMarkdown: original.bodyMarkdown, ownershipConfirmed: true
         )) { error in
             XCTAssertTrue(error.localizedDescription.contains("already exists"))
         }
@@ -898,7 +898,7 @@ final class SkillOverlapTests: XCTestCase {
             expectedRawText: original.rawText,
             name: original.name,
             description: original.description ?? "",
-            bodyMarkdown: "My edit."
+            bodyMarkdown: "My edit.", ownershipConfirmed: true
         )) { error in
             XCTAssertTrue(error.localizedDescription.contains("changed on disk"))
         }

@@ -619,6 +619,15 @@ struct MetagentCLI {
         }
 
         switch command {
+        case "co-use":
+            let json = try parseJSONOnly(Array(args.dropFirst()), command: "usage co-use")
+            let report = try MetagentCore.skillCoUse()
+            if json { try printJSON(report) }
+            else {
+                print(report.coverage)
+                print("90 days · excluded \(report.excludedBroadSessions) sessions with 10+ skills")
+                for pair in report.pairs { print("\(pair.sessions) sessions · \(pair.first) + \(pair.second)") }
+            }
         case "status":
             let json = try parseJSONOnly(Array(args.dropFirst()), command: "usage status")
             let snapshot = try MetagentCore.readSkillUsageSnapshot()
@@ -1242,7 +1251,11 @@ struct MetagentCLI {
         let progress = snapshot.totalBytes > 0
             ? Double(snapshot.processedBytes) / Double(snapshot.totalBytes)
             : 0
-        print("usage: \(snapshot.totalInvocations) invocations across \(snapshot.summaries.count) observed skills")
+        print(snapshot.coverageNote)
+        if let scan = snapshot.scan {
+            print("Latest scan \(scan.checkedAt ?? "unknown") · Claude \(scan.includesClaude) · compressed \(scan.includesCompressedArchives) · missing roots \(scan.missingRootCount) · warnings \(scan.warningCount)")
+        }
+        print("usage: \(snapshot.totalInvocations) observations across \(snapshot.summaries.count) observed skills")
         print("last index update: \(snapshot.lastUpdatedAt ?? "never")")
         if snapshot.isParserUpgradeBackfill {
             let displayVersion = snapshot.displayParserVersion.map(String.init) ?? "unknown"
@@ -1250,7 +1263,7 @@ struct MetagentCLI {
         }
         print("backfill: \(progress.formatted(.percent.precision(.fractionLength(1)))) (\(snapshot.completedFiles)/\(snapshot.totalFiles) files)")
         for skill in snapshot.summaries.prefix(20) {
-            print("  \(skill.skillName): \(skill.totalInvocations) invocations, \(skill.activeTurns) turns, \(skill.distinctThreads) threads")
+            print("  \(skill.skillName): \(skill.directInvocations) direct, \(skill.inferredInvocations) inferred, \(skill.activeTurns) turns, \(skill.distinctThreads) threads")
         }
     }
 
@@ -1290,6 +1303,7 @@ struct MetagentCLI {
             print("scope: \(scope) · \(location)")
         }
         if let provenance = detail.provenance {
+            print("source guidance: \(provenance.editGuidance)")
             print("provenance: \(provenance.manager) · \(provenance.authority) · \(provenance.mutability) · \(provenance.representation)")
             if let source = provenance.source {
                 print("  source: \(source)\(provenance.sourceType.map { " (\($0))" } ?? "")")
@@ -1325,11 +1339,12 @@ struct MetagentCLI {
         {
             print("script warning: \(warning)")
         }
+        print(detail.usageCoverage)
         if let usage = detail.usage {
-            print("usage: \(usage.totalInvocations) invocations · \(usage.invocations30d) in 30d · \(usage.invocations7d) in 7d · \(usage.distinctThreads) threads")
+            print("usage: \(usage.directInvocations) direct, \(usage.inferredInvocations) inferred · \(usage.invocations30d) in 30d · \(usage.invocations7d) in 7d · \(usage.distinctThreads) threads")
             if let lastUsedAt = usage.lastUsedAt { print("  last used: \(lastUsedAt)") }
         } else {
-            print("usage: no observed invocations")
+            print("usage: no local evidence for this path")
         }
         if let score = detail.score {
             print("score: \(score)\(detail.grade.map { " \($0)" } ?? "")")
@@ -1426,7 +1441,7 @@ struct MetagentCLI {
           metagent config show [--json]
           metagent skills <list|show|duplicates|scan|repair|doctor|sync-to-project|remove|archive|restore|archived|evaluate> [flags]
           metagent inventory [--json]
-          metagent usage <status|refresh> [flags]
+          metagent usage <status|refresh|co-use> [flags]
           metagent history <sample|show|events|coverage|backfill> [flags]
           metagent analyze [--root PATH] [--json] [--details|--verbose]
           metagent codebase [--root PATH] [--json] [--long-file-threshold N]
@@ -1445,6 +1460,7 @@ struct MetagentCLI {
 
         Usage:
           metagent usage status [--json]
+          metagent usage co-use [--json]
           metagent usage refresh [--include-archives] [--include-claude] [--max-bytes N] [--max-files N] [--json]
         """)
     }

@@ -453,7 +453,7 @@ func activeSkillPublication(for canonicalPath: String, in snapshot: SkillPublica
 }
 
 func skillPublicationUnavailableReason(_ skill: SkillInventoryItem) -> String? {
-    guard skill.mutability == "editable", skill.manager != "codex-plugin" else {
+    guard skill.mutability == "editable" || (skill.mutability == "review" && skill.manager == "local"), skill.manager != "codex-plugin" else {
         return "Publish the editable source, not an installed package."
     }
     guard skill.representation == "canonical",

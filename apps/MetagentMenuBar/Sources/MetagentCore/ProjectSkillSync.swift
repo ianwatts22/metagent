@@ -60,10 +60,14 @@ public struct ProjectSkillSyncReport: Encodable, Equatable, Sendable {
 
 /// Portable project ownership only. Never persist absolute source/home paths,
 /// accounts, lockfile contents or the user's other selected projects here.
-private struct ProjectSkillSyncManifest: Codable {
+struct ProjectSkillSyncManifest: Codable {
     struct Entry: Codable {
         let collection: ProjectSkillSyncCollection
         let contentHash: String
+
+        func matches(_ directory: URL) -> Bool {
+            (try? projectSyncBundle(at: directory, screening: false).hash) == contentHash
+        }
     }
     var version = 1
     var skills: [String: Entry] = [:]
@@ -151,7 +155,7 @@ extension MetagentCore {
         let global = try projectSyncRoot(globalSkillsRoot)
         let projectIdentity = try projectSyncIdentity(project)
         let globalIdentity = try projectSyncIdentity(global)
-        guard project != global, !global.path.hasPrefix(project.path + "/"),
+        guard !isProtectedSkillLocation(project), project != global, !global.path.hasPrefix(project.path + "/"),
               !project.path.hasPrefix(global.path + "/") else {
             throw projectSyncError("The project and global skills collection must be separate folders.")
         }
@@ -197,6 +201,7 @@ extension MetagentCore {
                     throw projectSyncError("This project skill belongs to another manager. Update it through that manager.")
                 }
                 if fileManager.fileExists(atPath: destination.path) {
+                    // Installer markers copied from the source are part of the manifest hash.
                     let existing = try projectSyncBundle(at: destination, screening: false)
                     destinationBundle = existing
                     guard let owned = manifest.skills[name], owned.collection == collection,
@@ -263,6 +268,12 @@ private func projectSyncDirectoryDestination(_ path: URL, under root: URL) throw
             || (try? path.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else {
         throw projectSyncError("The project skills path is linked or is not a directory. Nothing was copied.")
     }
+}
+
+func projectSkillSources(_ root: URL) throws -> [String: ProjectSkillSyncManifest.Entry] {
+    let manifest = root.appendingPathComponent(".agents").appendingPathComponent(projectSyncManifestName)
+    guard fileManager.fileExists(atPath: manifest.path) || isSymlink(manifest) else { return [:] }
+    return try projectSyncManifest(at: manifest, under: root).0.skills
 }
 
 private func projectSyncManifest(at path: URL, under root: URL) throws -> (ProjectSkillSyncManifest, String?) {
@@ -373,7 +384,8 @@ private func projectSyncBundle(
             let relative = prefix.isEmpty ? name : "\(prefix)/\(name)"
             // Finder metadata is not bundle content. Other added files,
             // including generated project notes, still block replacement.
-            if !screening && name == ".DS_Store" { continue }
+            if !screening && name == ".DS_Store",
+               let info = try directory.metadata(name), info.st_mode & S_IFMT == S_IFREG { continue }
             if screening && publicationPathIsExcluded(relative) {
                 findings.append(projectSyncFinding("excluded:\(relative)", path: relative,
                     message: "Generated or repository-local content is not copied.", severity: .warning))
@@ -383,6 +395,9 @@ private func projectSyncBundle(
                 throw projectSyncError("A bundled entry disappeared while copying.")
             }
             if (metadata.st_mode & S_IFMT) == S_IFDIR {
+                guard name != ".ardia-skill", name != ".DS_Store" else {
+                    throw projectSyncError("A metadata file was replaced with a directory.")
+                }
                 try walk(directory.child(name), prefix: relative, depth: depth + 1)
                 continue
             }

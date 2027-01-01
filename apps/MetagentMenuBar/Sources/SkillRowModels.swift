@@ -460,6 +460,8 @@ enum SkillSourceCategory: String, CaseIterable, Identifiable {
     case dotagentsLocal
     case dotagentsManaged
     case externalCLI
+    case synced
+    case projectCopy
     case codexSystem
     case codexInstalled
     case claude
@@ -475,6 +477,8 @@ enum SkillSourceCategory: String, CaseIterable, Identifiable {
         case .dotagentsLocal: "dotagents · external path"
         case .dotagentsManaged: "dotagents · package"
         case .externalCLI: "External CLI"
+        case .synced: "Synced profile"
+        case .projectCopy: "Metagent project copy"
         case .codexSystem: "Codex system"
         case .codexInstalled: "Codex installed"
         case .claude: "Claude installed"
@@ -515,6 +519,8 @@ enum SkillSourceCategory: String, CaseIterable, Identifiable {
             return usage.scope == "plugin" ? .plugin : .notInstalled
         }
         switch inventory.skill.manager {
+        case "synced": return .synced
+        case "metagent": return .projectCopy
         case "codex-plugin": return .plugin
         case "skills-cli": return .skillsCLI
         case "dotagents":
@@ -1109,7 +1115,7 @@ struct InventorySkillRow: Identifiable, Sendable {
                         skill,
                         variants: (portfolioVariantsByName[skill.name] ?? sortedVariants),
                         usage: matchedUsage,
-                        usageCoverageComplete: usage.isBackfillComplete
+                        usageCoverageComplete: usage.localCoverageComplete
                     ),
                     pluginEval: evaluationsByPath[canonicalPath]?.pluginEval,
                     codexReview: evaluationsByPath[canonicalPath]?.codexReview,
@@ -1210,6 +1216,7 @@ struct InventorySkillRow: Identifiable, Sendable {
     var upstreamHelp: String {
         [
             upstreamText == "—" ? "No upstream repository is recorded." : "Upstream: \(upstreamText)",
+            skill.editGuidance,
             skill.sourceURL,
             skill.source.map { "Recorded source: \($0)" },
         ]
@@ -1243,7 +1250,7 @@ struct InventorySkillRow: Identifiable, Sendable {
     var skillIconPath: String? { skill.iconSmallPath ?? skill.iconLargePath }
     var canEditIcon: Bool {
         skill.representation == "canonical"
-            && skill.mutability == "editable"
+            && (skill.mutability == "editable" || (skill.mutability == "review" && skill.manager == "local"))
             && skill.manager != "codex-plugin"
     }
     var canEditDocument: Bool { canEditIcon }

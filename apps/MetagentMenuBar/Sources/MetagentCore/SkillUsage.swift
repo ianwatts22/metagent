@@ -74,6 +74,56 @@ public struct SkillUsageSummary: Codable, Identifiable, Sendable, Equatable {
     public let lastUsedAt: String
 }
 
+public struct SkillCoUseReport: Encodable, Sendable {
+    public struct Pair: Encodable, Sendable, Equatable {
+        public let first: String
+        public let second: String
+        public let sessions: Int
+    }
+    public let coverage: String
+    public let scan: SkillUsageScan?
+    public let days = 90
+    public let excludedBroadSessions: Int
+    public let pairs: [Pair]
+}
+
+public struct SkillUsageScan: Codable, Sendable, Equatable {
+    public let status: String
+    public let checkedAt: String?
+    public let lastExtendedScanAt: String?
+    public let includesClaude: Bool
+    public let includesCompressedArchives: Bool
+    public let customRoots: Bool
+    public let missingRootCount: Int
+    public let retainedFilesOutsideScan: Int
+    public let warningCount: Int
+    public let skippedRecords: Bool
+    public let cloudCoverage: String
+
+    init(metadata: [String: String], upgrading: Bool, now: Date = Date()) {
+        cloudCoverage = "untested"
+        checkedAt = metadata["checked_at"]
+        lastExtendedScanAt = metadata["last_extended_scan_at"]
+        includesClaude = metadata["includes_claude"] == "1"
+        includesCompressedArchives = metadata["includes_archives"] == "1"
+        customRoots = metadata["custom_roots"] == "1"
+        missingRootCount = Int(metadata["missing_roots"] ?? "") ?? 0
+        retainedFilesOutsideScan = Int(metadata["outside_scan"] ?? "") ?? 0
+        warningCount = Int(metadata["scan_warnings"] ?? "") ?? 0
+        skippedRecords = metadata["skipped_records"] == "1"
+        if metadata["scan_failed"] == "1" { status = "failed" }
+        else if metadata["total_files"] == "0" || metadata["total_files"] == nil { status = "unavailable" }
+        else if upgrading { status = "updating" }
+        else if let checked = checkedAt.flatMap(MetagentCore.parseSkillUsageTimestamp) {
+            if now.timeIntervalSince(checked) > 86400 { status = "stale" }
+            else if metadata["is_complete"] != "1" || missingRootCount > 0 || warningCount > 0
+                || skippedRecords || retainedFilesOutsideScan > 0 { status = "partial" }
+            else if !includesClaude || !includesCompressedArchives || customRoots { status = "limited" }
+            else { status = "current" }
+        } else { status = "unknown" }
+    }
+}
+
 public struct SkillUsageSnapshot: Codable, Sendable, Equatable {
     public let summaries: [SkillUsageSummary]
     public let totalInvocations: Int
@@ -87,6 +137,16 @@ public struct SkillUsageSnapshot: Codable, Sendable, Equatable {
     public let targetParserVersion: Int
     public let coverageStartedAt: String?
     public let lastUpdatedAt: String?
+    public var scan: SkillUsageScan? = nil
+
+    public var localCoverageComplete: Bool {
+        isBackfillComplete && scan?.status == "current"
+    }
+
+    public var coverageNote: String {
+        let status = scan?.status ?? (totalFiles == 0 ? "unavailable" : "unknown")
+        return "Local evidence: \(status). Cloud coverage untested. Counts may include retained events outside the latest scan."
+    }
 
     public static let empty = SkillUsageSnapshot(
         summaries: [],
@@ -100,7 +160,8 @@ public struct SkillUsageSnapshot: Codable, Sendable, Equatable {
         displayParserVersion: nil,
         targetParserVersion: 0,
         coverageStartedAt: nil,
-        lastUpdatedAt: nil
+        lastUpdatedAt: nil,
+        scan: SkillUsageScan(metadata: [:], upgrading: false)
     )
 }
 
@@ -153,6 +214,10 @@ public struct AgentRunDurationStats: Codable, Sendable, Equatable {
 public extension MetagentCore {
     static func loadSkillUsageSnapshot(databasePath: String? = nil) -> SkillUsageSnapshot? {
         try? SkillUsageStore(path: databasePath).snapshot()
+    }
+
+    static func skillCoUse(databasePath: String? = nil) throws -> SkillCoUseReport {
+        try SkillUsageStore(path: databasePath, createDirectory: false).readCoUse()
     }
 
     /// CLI and analysis callers must distinguish unavailable evidence from zero reads.
@@ -221,8 +286,8 @@ public extension MetagentCore {
     }
 }
 
-private let skillUsageParserVersion = 17
-private let skillUsageLaunchCacheFormatVersion = 2
+private let skillUsageParserVersion = 18
+private let skillUsageLaunchCacheFormatVersion = 3
 private let skillUsageEventsTable = "skill_usage_events"
 private let skillUsageSourcesTable = "skill_usage_sources"
 private let agentRunsTable = "agent_runs"
@@ -265,6 +330,7 @@ private struct UsageSourceMetadata {
 
 
 private struct UsageSourceCheckpoint: Sendable {
+    var retainedOnly = false
     var offset: Int64
     var fileSize: Int64
     var modifiedAt: Double
@@ -1362,9 +1428,20 @@ private final class SkillUsageStore {
                 try? finishMaintenanceLease(id: maintenanceLeaseID)
             }
         }
+        var finished = false
+        defer {
+            if !finished { try? upsertMetadata(sharedDatabase, key: "scan_failed", value: "1") }
+        }
         var checkpoints = try loadSourceCheckpoints()
         let checkpointsByIdentity = indexCheckpointsByIdentity(checkpoints)
         let catalogRoots = resolvedSessionRoots(options.sessionRoots).map(\.path)
+        let claudeRoot = homeURL().appendingPathComponent(".claude/projects", isDirectory: true).standardizedFileURL
+        let requestedRoots = catalogRoots + (options.includeClaude ? [claudeRoot.path] : [])
+        let missingRoots = requestedRoots.filter {
+            var directory: ObjCBool = false
+            return !fileManager.fileExists(atPath: $0, isDirectory: &directory) || !directory.boolValue
+                || !fileManager.isReadableFile(atPath: $0)
+        }
         let catalogKey = UsageSourceCatalogKey(
             databasePath: path.standardizedFileURL.path,
             roots: catalogRoots
@@ -1393,8 +1470,6 @@ private final class SkillUsageStore {
         )
         var claudePaths = Set<String>()
         if options.includeClaude {
-            let claudeRoot = homeURL().appendingPathComponent(".claude/projects", isDirectory: true)
-                .standardizedFileURL
             var claudeSources = discoverSources(
                 roots: [claudeRoot.path], checkpoints: checkpoints, checkpointsByIdentity: checkpointsByIdentity
             ).filter { SkillUsageRecordDecoder.isClaudeSession($0.path, root: claudeRoot.path) }
@@ -1437,8 +1512,8 @@ private final class SkillUsageStore {
                     }
                 }
                 try migrateSource(from: migration.oldPath, to: migration.newPath, state: state)
-                checkpoints.removeValue(forKey: migration.oldPath)
-                let checkpoint = UsageSourceCheckpoint(state: state)
+                var checkpoint = UsageSourceCheckpoint(state: state)
+                checkpoint.retainedOnly = checkpoints.removeValue(forKey: migration.oldPath)?.retainedOnly == true
                 checkpoints[migration.newPath] = checkpoint
                 sources[migration.sourceIndex].checkpoint = checkpoint
             }
@@ -1459,11 +1534,17 @@ private final class SkillUsageStore {
         }
         let resetPaths = resetIndices.map { sources[$0].path }
         if !resetPaths.isEmpty {
-            try resetSources(resetPaths)
+            try resetSources(resetPaths.filter { checkpoints[$0]?.retainedOnly != true })
             for sourceIndex in resetIndices {
                 let path = sources[sourceIndex].path
-                checkpoints.removeValue(forKey: path)
-                sources[sourceIndex].checkpoint = nil
+                if checkpoints[path]?.retainedOnly == true {
+                    var restart = UsageSourceCheckpoint(state: UsageSourceState())
+                    restart.retainedOnly = true
+                    checkpoints[path] = restart
+                } else {
+                    checkpoints.removeValue(forKey: path)
+                }
+                sources[sourceIndex].checkpoint = checkpoints[path]
             }
         }
         let startingProcessedBytes = processedBytes(for: sources)
@@ -1482,7 +1563,14 @@ private final class SkillUsageStore {
         var filesRead = 0
         var bytesRead: Int64 = 0
         var invocationsAdded = 0
-        var warnings: [String] = []
+        var warnings = missingRoots.map { "Missing or unreadable session root: \($0)" }
+        if sources.contains(where: { $0.size == 0 && $0.checkpoint?.retainedOnly == true }) {
+            warnings.append("An empty session still has retained history.")
+        }
+        if discoveryFailed {
+            warnings.append("Some session folders could not be inspected.")
+            UsageSourceCatalogCache.shared.invalidate(databasePath: path.path)
+        }
         var identityCache: [String: ParsedSkillIdentity] = [:]
         let deadline = options.maximumDurationSeconds > 0
             ? ContinuousClock.now.advanced(by: .seconds(options.maximumDurationSeconds))
@@ -1492,7 +1580,9 @@ private final class SkillUsageStore {
             guard filesRead < options.maxFiles, bytesRead < options.maxBytes else { break }
             if bytesRead > 0, let deadline, ContinuousClock.now >= deadline { break }
             let source = sources[sourceIndex]
-            let state = try loadSourceState(path: source.path) ?? UsageSourceState()
+            let state = (source.checkpoint?.offset ?? 0) == 0
+                ? UsageSourceState()
+                : try loadSourceState(path: source.path) ?? UsageSourceState()
             let remainingBudget = max(1, options.maxBytes - bytesRead)
             let result: FileParseResult
             do {
@@ -1513,24 +1603,29 @@ private final class SkillUsageStore {
                 // Failed inputs have no cursor. Let older valid sources use the slice.
                 continue
             }
-            let added = try save(result: result, source: source)
-            let checkpoint = UsageSourceCheckpoint(state: result.state)
-            checkpoints[source.path] = checkpoint
-            sources[sourceIndex].checkpoint = checkpoint
             filesRead += 1
             bytesRead += result.bytesRead
-            invocationsAdded += added
             if let warning = result.warning {
                 warnings.append(warning)
             }
+            // Failed opens, failed seeks and incomplete first lines cannot replace history.
+            guard result.state.offset > state.offset else { continue }
+            invocationsAdded += try save(result: result, source: source)
+            var checkpoint = UsageSourceCheckpoint(state: result.state)
+            checkpoint.retainedOnly = source.checkpoint?.retainedOnly == true && !result.reachedEnd
+            checkpoints[source.path] = checkpoint
+            sources[sourceIndex].checkpoint = checkpoint
         }
 
         let progress = progress(for: sources)
         try saveProgress(
-            progress,
+            progress, options: options, missingRoots: missingRoots.count,
+            outsideScan: checkpoints.keys.count { !sourcePaths.contains($0) },
+            warnings: warnings,
             force: filesRead > 0 || !migrations.isEmpty || !resetPaths.isEmpty
         )
         let (snapshot, snapshotGeneration) = try snapshotAdvancingLaunchGeneration()
+        finished = true
         return SkillUsageStoredRefreshResult(
             report: SkillUsageRefreshReport(
                 snapshot: snapshot,
@@ -1547,7 +1642,10 @@ private final class SkillUsageStore {
     }
 
     func loadLaunchSnapshot() throws -> SkillUsageSnapshot? {
-        try loadLaunchEnvelope()?.snapshot
+        guard let snapshot = try loadLaunchEnvelope()?.snapshot else { return nil }
+        if let checked = snapshot.scan?.checkedAt.flatMap(MetagentCore.parseSkillUsageTimestamp),
+           Date().timeIntervalSince(checked) > 86400 { return nil }
+        return snapshot
     }
 
     func saveLaunchSnapshot(
@@ -1817,11 +1915,65 @@ private final class SkillUsageStore {
         }
     }
 
+    func readCoUse() throws -> SkillCoUseReport {
+        try withReadIndex { db in
+            guard let db else {
+                return SkillCoUseReport(coverage: SkillUsageSnapshot.empty.coverageNote, scan: nil,
+                                        excludedBroadSessions: 0, pairs: [])
+            }
+            try exec(db, "BEGIN;")
+            defer { try? exec(db, "ROLLBACK;") }
+            let summary = try snapshot(db)
+            let table = try previousGenerationExists(db) ? previousSkillUsageEventsTable : skillUsageEventsTable
+            var statement: OpaquePointer?
+            try prepare(db, """
+            WITH observed AS (
+              SELECT DISTINCT session_id,
+                CASE WHEN skill_id LIKE 'plugin:%' OR canonical_path = '' THEN 'id:' || skill_id
+                     ELSE 'path:' || canonical_path END AS identity
+              FROM \(table)
+              WHERE session_id != '' AND julianday(occurred_at) BETWEEN julianday('now', '-90 days') AND julianday('now')
+            ), sizes AS (
+              SELECT session_id, count(*) AS n FROM observed GROUP BY session_id
+            ), eligible AS (
+              SELECT * FROM observed JOIN sizes USING(session_id) WHERE n BETWEEN 2 AND 9
+            ), pairs AS (
+              SELECT a.identity AS x, b.identity AS y, count(*) AS shared
+              FROM eligible a JOIN eligible b ON a.session_id = b.session_id AND a.identity < b.identity
+              GROUP BY x,y ORDER BY shared DESC, x,y LIMIT 50
+            )
+            SELECT NULL,NULL,count(*) FROM sizes WHERE n >= 10
+            UNION ALL SELECT x,y,shared FROM pairs;
+            """, &statement)
+            defer { sqlite3_finalize(statement) }
+            var pairs: [SkillCoUseReport.Pair] = []
+            var excluded = 0
+            while true {
+                let step = sqlite3_step(statement)
+                if step == SQLITE_DONE { break }
+                guard step == SQLITE_ROW else { throw databaseError(db, "read co-use") }
+                let count = Int(sqlite3_column_int64(statement, 2))
+                if let first = optionalText(statement, 0) {
+                    pairs.append(.init(first: first, second: text(statement, 1), sessions: count))
+                } else { excluded = count }
+            }
+            return SkillCoUseReport(coverage: summary.coverageNote, scan: summary.scan,
+                                    excludedBroadSessions: excluded, pairs: pairs)
+        }
+    }
+
     func readSnapshot() throws -> SkillUsageSnapshot {
+        try withReadIndex { db in
+            guard let db else { return .empty }
+            return try consistentSnapshot(db)
+        }
+    }
+
+    private func withReadIndex<T>(_ read: (OpaquePointer?) throws -> T) throws -> T {
         // A fresh installation has no index. Permission and SQLite errors must propagate.
         var info = stat()
         if lstat(path.path, &info) != 0, errno == ENOENT {
-            return .empty
+            return try read(nil)
         }
         var db: OpaquePointer?
         defer { sqlite3_close(db) }
@@ -1830,7 +1982,7 @@ private final class SkillUsageStore {
         }
         try exec(db, "PRAGMA busy_timeout=2500;")
         try exec(db, "PRAGMA temp_store=MEMORY;")
-        return try consistentSnapshot(db)
+        return try read(db)
     }
 
     func snapshot() throws -> SkillUsageSnapshot {
@@ -2179,7 +2331,8 @@ private final class SkillUsageStore {
                 db,
                 "SELECT MIN(NULLIF(coverage_started_at, '')) FROM \(coverageTable);"
             ),
-            lastUpdatedAt: metadata["last_updated_at"]
+            lastUpdatedAt: metadata["last_updated_at"],
+            scan: SkillUsageScan(metadata: metadata, upgrading: isParserUpgradeBackfill)
         )
     }
 
@@ -2248,6 +2401,8 @@ private final class SkillUsageStore {
         return Int(fingerprint[..<separator])
     }
 
+    private var discoveryFailed = false
+
     private func discoverSources(
         roots: [String],
         includeArchives: Bool = false,
@@ -2290,8 +2445,9 @@ private final class SkillUsageStore {
             guard let enumerator = fileManager.enumerator(
                 at: root,
                 includingPropertiesForKeys: nil,
-                options: [.skipsHiddenFiles, .skipsPackageDescendants]
-            ) else { continue }
+                options: [.skipsHiddenFiles, .skipsPackageDescendants],
+                errorHandler: { _, _ in self.discoveryFailed = true; return true }
+            ) else { discoveryFailed = true; continue }
             for case let fileURL as URL in enumerator {
                 guard fileURL.pathExtension == "jsonl"
                     || (includeArchives && UsageArchive.matches(fileURL.lastPathComponent)
@@ -2502,8 +2658,8 @@ private final class SkillUsageStore {
                 }
                 guard let parsed else { return false }
                 entryOffset += parsed.length
-                guard parsed.error == 0,
-                      parsed.name != ".",
+                guard parsed.error == 0 else { return false }
+                guard parsed.name != ".",
                       parsed.name != "..",
                       !parsed.name.hasPrefix(".")
                 else { continue }
@@ -2773,6 +2929,14 @@ private final class SkillUsageStore {
     }
 
 
+    private func executeForSource(_ db: OpaquePointer?, _ sql: String, _ path: String) throws {
+        var statement: OpaquePointer?
+        try prepare(db, sql, &statement)
+        defer { sqlite3_finalize(statement) }
+        bind(statement, 1, path)
+        guard sqlite3_step(statement) == SQLITE_DONE else { throw databaseError(db, "replace retained usage") }
+    }
+
     private func save(result: FileParseResult, source: UsageSource) throws -> Int {
         var db: OpaquePointer?
         try open(&db)
@@ -2780,11 +2944,23 @@ private final class SkillUsageStore {
         try createSchema(db)
         try exec(db, "BEGIN IMMEDIATE;")
         do {
+            let replay = source.checkpoint?.retainedOnly == true
+            let suffix = replay ? "_replay" : ""
+            if replay && source.checkpoint?.offset == 0 {
+                for table in [skillUsageEventsTable, agentRunsTable] {
+                    try exec(db, """
+                        CREATE TABLE IF NOT EXISTS \(table)_replay AS SELECT * FROM \(table) WHERE 0;
+                        CREATE INDEX IF NOT EXISTS \(table)_by_source ON \(table)(source_path);
+                        CREATE INDEX IF NOT EXISTS \(table)_replay_by_source ON \(table)_replay(source_path);
+                        """)
+                    try executeForSource(db, "DELETE FROM \(table)_replay WHERE source_path = ?", source.path)
+                }
+            }
             var added = 0
             for event in result.events {
                 var statement: OpaquePointer?
                 try prepare(db, """
-                INSERT OR IGNORE INTO skill_usage_events (
+                INSERT OR IGNORE INTO skill_usage_events\(suffix) (
                   event_id, skill_id, skill_name, canonical_path, scope,
                   occurred_at, session_id, turn_id, cwd, evidence,
                   invocation_kind, confidence, source_path, call_id
@@ -2814,7 +2990,7 @@ private final class SkillUsageStore {
             for run in result.runs {
                 var statement: OpaquePointer?
                 try prepare(db, """
-                INSERT OR IGNORE INTO agent_runs (
+                INSERT OR IGNORE INTO agent_runs\(suffix) (
                   run_id, session_id, turn_id, cwd, started_at, completed_at,
                   duration_ms, run_kind, source_path
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
@@ -2831,6 +3007,17 @@ private final class SkillUsageStore {
                 bind(statement, 9, run.sourcePath)
                 guard sqlite3_step(statement) == SQLITE_DONE else {
                     throw databaseError(db, "insert agent run")
+                }
+            }
+
+            // Publish the replacement and its cursor together, even across bounded slices.
+            if replay && result.reachedEnd {
+                for table in [skillUsageEventsTable, agentRunsTable] {
+                    try executeForSource(db, "DELETE FROM \(table) WHERE source_path = ?", source.path)
+                    try executeForSource(db, """
+                        INSERT OR IGNORE INTO \(table) SELECT * FROM \(table)_replay WHERE source_path = ?
+                        """, source.path)
+                    try executeForSource(db, "DELETE FROM \(table)_replay WHERE source_path = ?", source.path)
                 }
             }
 
@@ -2874,7 +3061,7 @@ private final class SkillUsageStore {
             bind(sourceStatement, 12, result.state.runSessionID)
             bind(sourceStatement, 13, result.state.runSessionStartedAt)
             bind(sourceStatement, 14, result.state.runKind)
-            sqlite3_bind_int(sourceStatement, 15, Int32(skillUsageParserVersion))
+            sqlite3_bind_int(sourceStatement, 15, replay && !result.reachedEnd ? 0 : Int32(skillUsageParserVersion))
             guard sqlite3_step(sourceStatement) == SQLITE_DONE else {
                 throw databaseError(db, "save usage cursor")
             }
@@ -2893,21 +3080,23 @@ private final class SkillUsageStore {
         try createSchema(db)
         var statement: OpaquePointer?
         try prepare(db, """
-        SELECT path, byte_offset, file_size, modified_at, file_identity, prefix_fingerprint
+        SELECT path, byte_offset, file_size, modified_at, file_identity, prefix_fingerprint, parser_version
         FROM skill_usage_sources
-        WHERE parser_version = ?;
+        WHERE parser_version IN (0, ?);
         """, &statement)
         defer { sqlite3_finalize(statement) }
         sqlite3_bind_int(statement, 1, Int32(skillUsageParserVersion))
         var checkpoints: [String: UsageSourceCheckpoint] = [:]
         while sqlite3_step(statement) == SQLITE_ROW {
-            checkpoints[text(statement, 0)] = UsageSourceCheckpoint(
+            let path = text(statement, 0)
+            checkpoints[path] = UsageSourceCheckpoint(
                 offset: sqlite3_column_int64(statement, 1),
                 fileSize: sqlite3_column_int64(statement, 2),
                 modifiedAt: sqlite3_column_double(statement, 3),
                 fileIdentity: text(statement, 4),
                 prefixFingerprint: text(statement, 5)
             )
+            if sqlite3_column_int(statement, 6) == 0 { checkpoints[path]?.retainedOnly = true }
         }
         return checkpoints
     }
@@ -2940,7 +3129,7 @@ private final class SkillUsageStore {
                session_id, cwd, turn_id, coverage_started_at, pending_events_json,
                run_session_id, run_session_started_at, run_kind
         FROM skill_usage_sources
-        WHERE path = ? AND parser_version = ?;
+        WHERE path = ? AND parser_version IN (0, ?);
         """, &statement)
         defer { sqlite3_finalize(statement) }
         bind(statement, 1, path)
@@ -2982,22 +3171,16 @@ private final class SkillUsageStore {
         try createSchema(db)
         try exec(db, "BEGIN IMMEDIATE;")
         do {
-            var eventStatement: OpaquePointer?
-            try prepare(db, "UPDATE skill_usage_events SET source_path = ? WHERE source_path = ?;", &eventStatement)
-            defer { sqlite3_finalize(eventStatement) }
-            bind(eventStatement, 1, newPath)
-            bind(eventStatement, 2, oldPath)
-            guard sqlite3_step(eventStatement) == SQLITE_DONE else {
-                throw databaseError(db, "migrate usage events")
-            }
-
-            var runStatement: OpaquePointer?
-            try prepare(db, "UPDATE agent_runs SET source_path = ? WHERE source_path = ?;", &runStatement)
-            defer { sqlite3_finalize(runStatement) }
-            bind(runStatement, 1, newPath)
-            bind(runStatement, 2, oldPath)
-            guard sqlite3_step(runStatement) == SQLITE_DONE else {
-                throw databaseError(db, "migrate agent runs")
+            for table in [skillUsageEventsTable, agentRunsTable, "skill_usage_events_replay", "agent_runs_replay"] {
+                guard try tableExists(db, table) else { continue }
+                var statement: OpaquePointer?
+                try prepare(db, "UPDATE \(table) SET source_path = ? WHERE source_path = ?", &statement)
+                defer { sqlite3_finalize(statement) }
+                bind(statement, 1, newPath)
+                bind(statement, 2, oldPath)
+                guard sqlite3_step(statement) == SQLITE_DONE else {
+                    throw databaseError(db, "migrate usage history")
+                }
             }
 
             let pendingData = try JSONEncoder().encode(state.pendingEvents)
@@ -3098,6 +3281,7 @@ private final class SkillUsageStore {
 
     private func saveProgress(
         _ progress: (totalFiles: Int, completedFiles: Int, totalBytes: Int64, processedBytes: Int64, isComplete: Bool),
+        options: SkillUsageRefreshOptions, missingRoots: Int, outsideScan: Int, warnings: [String],
         force: Bool
     ) throws {
         var db: OpaquePointer?
@@ -3111,34 +3295,70 @@ private final class SkillUsageStore {
             "processed_bytes": String(progress.processedBytes),
             "is_complete": progress.isComplete ? "1" : "0"
         ]
-        if !force {
-            let metadata = try loadMetadata(db, table: skillUsageMetadataTable)
-            if values.allSatisfy({ metadata[$0.key] == $0.value }) { return }
+        let metadata = try loadMetadata(db, table: skillUsageMetadataTable)
+        let now = iso8601Formatter.string(from: Date())
+        if force || values.contains(where: { metadata[$0.key] != $0.value }) {
+            values["last_updated_at"] = now
         }
-        values["last_updated_at"] = iso8601Formatter.string(from: Date())
+        values["checked_at"] = now
+        values["scan_failed"] = "0"
+        values["includes_archives"] = options.includeCompressedArchives ? "1" : "0"
+        values["includes_claude"] = options.includeClaude ? "1" : "0"
+        values["custom_roots"] = options.sessionRoots.isEmpty ? "0" : "1"
+        values["missing_roots"] = String(missingRoots)
+        values["scan_warnings"] = String(warnings.count)
+        if warnings.contains(where: { $0.hasPrefix("Skipped oversized") }) { values["skipped_records"] = "1" }
+        let clean = progress.isComplete && warnings.isEmpty && metadata["skipped_records"] != "1"
         try exec(db, "BEGIN IMMEDIATE;")
         do {
-            for (key, value) in values {
-                var statement: OpaquePointer?
-                try prepare(db, """
-                INSERT INTO skill_usage_metadata (key, value) VALUES (?, ?)
-                ON CONFLICT(key) DO UPDATE SET value = excluded.value;
-                """, &statement)
-                defer { sqlite3_finalize(statement) }
-                bind(statement, 1, key)
-                bind(statement, 2, value)
-                guard sqlite3_step(statement) == SQLITE_DONE else {
-                    throw databaseError(db, "save usage metadata")
-                }
-            }
-            if progress.isComplete {
+            var retained = outsideScan
+            if progress.isComplete, try previousGenerationExists(db) {
+                retained += try retainUnavailableHistory(db)
                 try dropPreviousGeneration(db)
+            }
+            values["outside_scan"] = String(retained)
+            if clean, retained == 0, options.includeClaude, options.includeCompressedArchives, options.sessionRoots.isEmpty {
+                values["last_extended_scan_at"] = now
+            }
+            for (key, value) in values where metadata[key] != value {
+                try upsertMetadata(db, key: key, value: value)
             }
             try exec(db, "COMMIT;")
         } catch {
             try? exec(db, "ROLLBACK;")
             throw error
         }
+    }
+
+    // Keep observations from missing sources, never their old parser cursors.
+    // Version zero tracks replay progress while the original rows remain visible.
+    private func retainUnavailableHistory(_ db: OpaquePointer?) throws -> Int {
+        for (current, previous) in [(skillUsageEventsTable, previousSkillUsageEventsTable),
+                                    (agentRunsTable, previousAgentRunsTable)] {
+            guard try tableExists(db, previous) else { continue }
+            try exec(db, """
+                INSERT OR IGNORE INTO \(current)
+                SELECT prior.* FROM \(previous) prior
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM skill_usage_sources
+                    WHERE path = prior.source_path AND byte_offset >= file_size AND parser_version != 0
+                );
+                """)
+        }
+        try exec(db, """
+            INSERT OR IGNORE INTO skill_usage_sources
+              (path, byte_offset, file_size, modified_at, session_id, cwd, turn_id,
+               coverage_started_at, parser_version, updated_at)
+            SELECT prior.path, 0, 0, 0, '', '', '', prior.coverage_started_at, 0, datetime('now')
+            FROM \(previousSkillUsageSourcesTable) prior
+            WHERE prior.path IN (SELECT source_path FROM skill_usage_events UNION SELECT source_path FROM agent_runs);
+            """)
+        let retained = Int(sqlite3_changes(db))
+        try exec(db, """
+            UPDATE skill_usage_sources SET parser_version = 0, byte_offset = 0
+            WHERE byte_offset < file_size AND path IN (SELECT path FROM \(previousSkillUsageSourcesTable));
+            """)
+        return retained
     }
 
     @discardableResult
@@ -3161,6 +3381,7 @@ private final class SkillUsageStore {
             } else {
                 try dropCurrentGeneration(db)
             }
+            try exec(db, "DROP TABLE IF EXISTS skill_usage_events_replay; DROP TABLE IF EXISTS agent_runs_replay;")
             try createSchema(db)
             var statement: OpaquePointer?
             try prepare(db, """

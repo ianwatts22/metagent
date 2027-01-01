@@ -104,3 +104,11 @@ func writeSkillFixture(
     )
     return directory
 }
+
+extension SkillUsageScan {
+    static var completeFixture: Self {
+        Self(metadata: ["total_files": "1", "is_complete": "1", "includes_archives": "1",
+                        "includes_claude": "1", "checked_at": ISO8601DateFormatter().string(from: Date())],
+             upgrading: false)
+    }
+}

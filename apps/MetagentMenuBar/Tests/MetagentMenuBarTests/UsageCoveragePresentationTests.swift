@@ -23,7 +23,7 @@ import Testing
 }
 
 @Test func usageCoverageHelpPreservesCompleteAndUnavailableMeanings() {
-    #expect(overviewUsageCoverageCaveat(.complete) == "Retained session history is fully indexed.")
+    #expect(overviewUsageCoverageCaveat(.complete) == "The latest extended local scan finished. Cloud activity is unverified.")
     #expect(overviewUsageCoverageCaveat(.unavailable).contains("absence of observed reads is not evidence"))
     #expect(!overviewUsageCoverageCaveat(.complete).contains("provisional"))
 }

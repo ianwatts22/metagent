@@ -118,7 +118,7 @@ final class SkillProvenanceTests: XCTestCase {
         """.write(to: agents.appendingPathComponent("openai.yaml"), atomically: true, encoding: .utf8)
         let png = try XCTUnwrap(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="))
 
-        let report = try MetagentCore.updateSkillIcon(skillPath: skill.path, pngData: png)
+        let report = try MetagentCore.updateSkillIcon(skillPath: skill.path, pngData: png, ownershipConfirmed: true)
         let metadata = try String(contentsOfFile: report.metadataPath, encoding: .utf8)
 
         XCTAssertTrue(FileManager.default.fileExists(atPath: report.iconPath))
@@ -130,6 +130,11 @@ final class SkillProvenanceTests: XCTestCase {
         let inventoried = try XCTUnwrap(try scan(root).projects.first?.skills.first)
         XCTAssertEqual(inventoried.iconSmallPath, report.iconPath)
         XCTAssertEqual(inventoried.iconLargePath, report.iconPath)
+
+        let invalid = Data([0xff, 0xfe, 0x80])
+        try invalid.write(to: URL(fileURLWithPath: report.metadataPath))
+        XCTAssertThrowsError(try MetagentCore.updateSkillIcon(skillPath: skill.path, pngData: png, ownershipConfirmed: true))
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: report.metadataPath)), invalid)
     }
 
     func testUpdateSkillIconRejectsMalformedPNG() throws {
@@ -138,7 +143,7 @@ final class SkillProvenanceTests: XCTestCase {
         let skill = root.appendingPathComponent(".agents/skills/demo")
         let malformed = Data([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00])
 
-        XCTAssertThrowsError(try MetagentCore.updateSkillIcon(skillPath: skill.path, pngData: malformed))
+        XCTAssertThrowsError(try MetagentCore.updateSkillIcon(skillPath: skill.path, pngData: malformed, ownershipConfirmed: true))
         XCTAssertFalse(FileManager.default.fileExists(atPath: skill.appendingPathComponent("assets/metagent-icon.png").path))
     }
 
@@ -154,7 +159,7 @@ final class SkillProvenanceTests: XCTestCase {
         )
         let png = try XCTUnwrap(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="))
 
-        XCTAssertThrowsError(try MetagentCore.updateSkillIcon(skillPath: skill.path, pngData: png))
+        XCTAssertThrowsError(try MetagentCore.updateSkillIcon(skillPath: skill.path, pngData: png, ownershipConfirmed: true))
         XCTAssertFalse(FileManager.default.fileExists(atPath: external.appendingPathComponent("metagent-icon.png").path))
     }
 
@@ -180,7 +185,7 @@ final class SkillProvenanceTests: XCTestCase {
         XCTAssertEqual(skill.manager, "local")
         XCTAssertEqual(skill.authority, "unknown")
         XCTAssertEqual(skill.originKind, "project-local")
-        XCTAssertEqual(skill.mutability, "editable")
+        XCTAssertEqual(skill.mutability, "review")
         XCTAssertEqual(skill.sourceType, "local")
         let removal = try MetagentCore.planSkillRemoval(projectRoot: root.path, skillName: "demo")
         XCTAssertTrue(removal.applySupported)
@@ -260,15 +265,15 @@ final class SkillProvenanceTests: XCTestCase {
         XCTAssertEqual(localSkill.originKind, "project-local")
     }
 
-    func testIndependentClaudeSkillHasNamedManagerAndAuthority() throws {
+    func testIndependentClaudeSkillRequiresReview() throws {
         let root = try fixtureRoot("claude")
         try writeSkill(named: "demo", under: root.appendingPathComponent(".claude/skills"))
 
         let skill = try XCTUnwrap(try scan(root).projects.first?.skills.first)
 
-        XCTAssertEqual(skill.manager, "claude")
-        XCTAssertEqual(skill.authority, "claude-installed")
-        XCTAssertEqual(skill.originKind, "claude-installed")
+        XCTAssertEqual(skill.manager, "unknown")
+        XCTAssertEqual(skill.authority, "unknown")
+        XCTAssertEqual(skill.mutability, "review")
     }
 
     func testStandaloneRemovalRejectsSymlinkedAgentContainer() throws {
@@ -325,6 +330,64 @@ final class SkillProvenanceTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: recovery.appendingPathComponent("SKILL.md").path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: recoveryRoot.appendingPathComponent("before.json").path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: recoveryRoot.appendingPathComponent("after.json").path))
+    }
+
+    func testInstallerEvidenceBeatsGitAndProtectsEveryWriter() throws {
+        let root = try fixtureRoot("installer")
+        let skills = root.appendingPathComponent(".agents/skills")
+        try writeSkill(named: "browser", under: skills)
+        let dir = skills.appendingPathComponent("browser")
+        try "{}".write(to: dir.appendingPathComponent(".ardia-skill"), atomically: true, encoding: .utf8)
+        try runGit(["init"], at: root)
+        try runGit(["add", ".agents"], at: root)
+        let item = try XCTUnwrap(try readProjectSkills(root: root).skills.first)
+        XCTAssertEqual(item.authority, "Ardia")
+        XCTAssertEqual(item.mutability, "managed-read-only")
+        XCTAssertTrue(FileManager.default.isWritableFile(atPath: dir.path))
+        try assertProtected(dir)
+        XCTAssertFalse(try MetagentCore.planSkillRemoval(projectRoot: root.path, skillName: "browser").applySupported)
+        try #"{"skills":{"browser":{"source":"other/tool"}}}"#.write(
+            to: root.appendingPathComponent("skills-lock.json"), atomically: true, encoding: .utf8)
+        XCTAssertEqual(try readProjectSkills(root: root).skills.first?.mutability, "review")
+    }
+
+    func testProviderAndProfileBoundaries() throws {
+        let root = try fixtureRoot("profiles")
+        for path in [".agents/skills/synced/one", ".agents/skills/synced/two", ".codex/skills/.system",
+                     ".codex/skills", ".codex/plugins/cache/example/plugin/version/skills"] {
+            let container = root.appendingPathComponent(path)
+            try writeSkill(named: "demo", under: container)
+            try assertProtected(container.appendingPathComponent("demo"))
+        }
+        let items = try readProjectSkills(root: root).skills
+        XCTAssertEqual(items.filter { $0.manager == "synced" }.count, 2)
+        XCTAssertEqual(items.filter { $0.scope == "system" }.first?.authority, "codex-system")
+        XCTAssertEqual(items.filter { $0.mutability == "review" }.count, 1)
+        XCTAssertFalse(items.contains { $0.mutability == "editable" })
+    }
+
+    func testLockChangesAfterScanAndInvalidLocksBlockWrites() throws {
+        let root = try fixtureRoot("locks")
+        let skills = root.appendingPathComponent(".agents/skills")
+        try writeSkill(named: "demo", under: skills)
+        XCTAssertEqual(try readProjectSkills(root: root).skills.first?.manager, "local")
+        XCTAssertThrowsError(try MetagentCore.replacePersonalPathsWithTilde(at: skills.appendingPathComponent("demo").path))
+        for state in [#"{"skills":{"demo":{"source":"example/package"}}}"#, "{"] {
+            try state.write(to: root.appendingPathComponent("skills-lock.json"), atomically: true, encoding: .utf8)
+            try assertProtected(skills.appendingPathComponent("demo"))
+        }
+    }
+
+    private func assertProtected(_ directory: URL) throws {
+        let document = try MetagentCore.loadSkillDocument(at: directory.path)
+        XCTAssertThrowsError(try MetagentCore.updateSkillDocument(at: directory.path,
+            expectedRawText: document.rawText, name: "changed", description: "Edit", bodyMarkdown: "New", ownershipConfirmed: true))
+        XCTAssertThrowsError(try MetagentCore.replacePersonalPathsWithTilde(at: directory.path, ownershipConfirmed: true))
+        let png = try XCTUnwrap(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="))
+        XCTAssertThrowsError(try MetagentCore.updateSkillIcon(skillPath: directory.path, pngData: png, ownershipConfirmed: true)) {
+            XCTAssertEqual(($0 as NSError).domain, "MetagentSkillOwnership")
+        }
+        XCTAssertEqual(try MetagentCore.loadSkillDocument(at: directory.path).rawText, document.rawText)
     }
 
     private func fixtureRoot(_ label: String) throws -> URL {

@@ -44,7 +44,7 @@ public enum MetagentCore {
             .appendingPathComponent("config.toml")
     }
 
-    public static func updateSkillIcon(skillPath: String, pngData: Data) throws -> SkillIconUpdateReport {
+    public static func updateSkillIcon(skillPath: String, pngData: Data, ownershipConfirmed: Bool = false) throws -> SkillIconUpdateReport {
         let skill = URL(fileURLWithPath: skillPath).standardizedFileURL
         guard skill.resolvingSymlinksInPath().standardizedFileURL.path == skill.path,
               isRegularOrSymlinkedFile(skill.appendingPathComponent("SKILL.md"))
@@ -53,6 +53,7 @@ public enum MetagentCore {
                 NSLocalizedDescriptionKey: "Icons can only be changed on a canonical editable skill directory."
             ])
         }
+        try requireLocalSkill(skill, confirmed: ownershipConfirmed)
         guard let imageSource = CGImageSourceCreateWithData(pngData as CFData, nil),
               (CGImageSourceGetType(imageSource) as String?) == "public.png",
               CGImageSourceGetCount(imageSource) == 1,
@@ -76,11 +77,16 @@ public enum MetagentCore {
                 NSLocalizedDescriptionKey: "The icon or metadata destination is symlinked outside the skill."
             ])
         }
+        let existing: String
+        do {
+            existing = try String(contentsOf: metadata, encoding: .utf8)
+        } catch CocoaError.fileReadNoSuchFile {
+            existing = ""
+        }
         try fileManager.createDirectory(at: assets, withIntermediateDirectories: true)
         try fileManager.createDirectory(at: agents, withIntermediateDirectories: true)
         try pngData.write(to: icon, options: .atomic)
 
-        let existing = (try? String(contentsOf: metadata, encoding: .utf8)) ?? ""
         let updated = upsertSkillIconMetadata(existing, iconPath: "assets/metagent-icon.png")
         try updated.write(to: metadata, atomically: true, encoding: .utf8)
         return SkillIconUpdateReport(
@@ -1033,7 +1039,7 @@ public enum MetagentCore {
         let projections = project.skills.filter { candidate in
             guard candidate.name == skillName,
                   candidate.path != skill.path,
-                  !candidate.symlinkedContainer
+                  candidate.isProviderProjection
             else { return false }
             let candidateURL = URL(fileURLWithPath: candidate.path)
             return isSymlink(candidateURL) && symlink(candidateURL, resolvesTo: skill)

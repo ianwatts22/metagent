@@ -205,7 +205,42 @@ final class SkillPublicationTests: XCTestCase {
         ))
     }
 
-    func testCanonicalSourceOverwritesExternalDestinationEdits() throws {
+    func testExistingMirrorNeedsConfirmationAndRechecksNewManager() throws {
+        let fixture = try PublicationFixture()
+        defer { fixture.remove() }
+        let source = try fixture.skill(named: "sample")
+        let enabled = try MetagentCore.enableSkillPublicationForTesting(sourcePath: source.path,
+            skillName: "sample", repositoryPath: fixture.repository.path, storePath: fixture.store)
+        var legacy = enabled.snapshot
+        legacy.records[0].sourceConfirmed = nil
+        try MetagentCore.saveSkillPublicationSnapshot(legacy, path: fixture.store)
+        XCTAssertEqual(try MetagentCore.reconcileSkillPublications(storePath: fixture.store).blockedRecordIDs.count, 1)
+        try MetagentCore.saveSkillPublicationSnapshot(enabled.snapshot, path: fixture.store)
+        try "{}".write(to: source.appendingPathComponent(".ardia-skill"), atomically: true, encoding: .utf8)
+        XCTAssertEqual(try MetagentCore.reconcileSkillPublications(storePath: fixture.store).blockedRecordIDs.count, 1)
+    }
+
+    func testMirrorIgnoresFinderFilesButProtectsOtherExcludedContent() throws {
+        let fixture = try PublicationFixture()
+        defer { fixture.remove() }
+        let source = try fixture.skill(named: "demo")
+        _ = try MetagentCore.enableSkillPublicationForTesting(
+            sourcePath: source.path, skillName: "demo", repositoryPath: fixture.repository.path, storePath: fixture.store
+        )
+        let destination = fixture.publicSkill(named: "demo")
+        try Data().write(to: destination.appendingPathComponent("references/.DS_Store"))
+        let noOp = try MetagentCore.reconcileSkillPublicationsForTesting(storePath: fixture.store)
+        XCTAssertTrue(noOp.blockedRecordIDs.isEmpty)
+        XCTAssertTrue(noOp.mirroredRecordIDs.isEmpty)
+        try Data("New".utf8).write(to: source.appendingPathComponent("note.md"))
+        XCTAssertEqual(try MetagentCore.reconcileSkillPublicationsForTesting(storePath: fixture.store).mirroredRecordIDs.count, 1)
+        let notes = destination.appendingPathComponent(".cache")
+        try Data("Private".utf8).write(to: notes)
+        XCTAssertEqual(try MetagentCore.reconcileSkillPublicationsForTesting(storePath: fixture.store).blockedRecordIDs.count, 1)
+        XCTAssertEqual(try Data(contentsOf: notes), Data("Private".utf8))
+    }
+
+    func testReconciliationPreservesExternalDestinationEdits() throws {
         let fixture = try PublicationFixture()
         defer { fixture.remove() }
         let source = try fixture.skill(named: "source-wins")
@@ -221,14 +256,8 @@ final class SkillPublicationTests: XCTestCase {
 
         let report = try MetagentCore.reconcileSkillPublicationsForTesting(storePath: fixture.store)
 
-        XCTAssertEqual(report.mirroredRecordIDs.count, 1)
-        XCTAssertEqual(
-            try String(contentsOf: publicSkillFile, encoding: .utf8),
-            try String(
-                contentsOf: source.appendingPathComponent("SKILL.md"),
-                encoding: .utf8
-            )
-        )
+        XCTAssertEqual(report.blockedRecordIDs.count, 1)
+        XCTAssertEqual(try String(contentsOf: publicSkillFile, encoding: .utf8), "external edit\n")
     }
 
     func testBlockedUpdateRetainsLastSafePublicCopy() throws {
@@ -550,13 +579,17 @@ final class SkillPublicationTests: XCTestCase {
         defer { fixture.remove() }
         let original = try fixture.skill(named: "persisted-outside")
         let source = fixture.root.appendingPathComponent("persisted-outside")
-        try FileManager.default.moveItem(at: original, to: source)
         _ = try MetagentCore.enableSkillPublicationForTesting(
-            sourcePath: source.path,
+            sourcePath: original.path,
             skillName: "persisted-outside",
             repositoryPath: fixture.repository.path,
             storePath: fixture.store
         )
+        try FileManager.default.moveItem(at: original, to: source)
+        let legacy = try String(contentsOf: fixture.store, encoding: .utf8)
+            .replacingOccurrences(of: "private\\/.agents\\/skills\\/", with: "")
+            .replacingOccurrences(of: "private/.agents/skills/", with: "")
+        try legacy.write(to: fixture.store, atomically: true, encoding: .utf8)
         let publicDocument = fixture.publicSkill(named: "persisted-outside")
             .appendingPathComponent("references/note.md")
         try "unsafe new version\n".write(

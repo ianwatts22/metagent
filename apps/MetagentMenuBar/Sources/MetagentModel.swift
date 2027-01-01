@@ -4,6 +4,20 @@ import Foundation
 import MetagentCore
 import SwiftUI
 
+@MainActor
+func confirmSkillSource(_ path: String) -> Bool {
+    let alert = NSAlert()
+    alert.messageText = "Do you maintain this source?"
+    alert.informativeText = """
+    \(path)
+
+    Metagent could not verify ownership. Check the installer and Git history, including removed lock entries. For vendor copies, put exceptions in the owning AGENTS.md.
+    """
+    alert.addButton(withTitle: "Cancel")
+    alert.addButton(withTitle: "I Maintain This Source")
+    return alert.runModal() == .alertSecondButtonReturn
+}
+
 typealias SkillRemovalRequest = SkillRemovalTarget
 
 private struct SkillRemovalOutcome: Sendable {
@@ -544,6 +558,7 @@ final class MetagentModel: ObservableObject {
             publicationStatusText = "Publish from a personal or project .agents/skills folder."
             return false
         }
+        guard source.path == sourcePath, confirmSkillSource(source.path) else { return false }
         isPublicationSyncing = true
         publicationStatusText = "Checking and mirroring \(skillName)…"
         Task { [weak self] in
@@ -1292,7 +1307,7 @@ final class MetagentModel: ObservableObject {
             if let trigger = pendingHistoryTrigger {
                 pendingHistoryTrigger = nil
                 recordHistory(trigger: trigger)
-            } else if usageSnapshot.isBackfillComplete,
+            } else if usageSnapshot.localCoverageComplete,
                       historyBackfillAwaitingCompleteUsage
             {
                 // The first bounded slice recorded a partial reconstruction.
@@ -1475,11 +1490,12 @@ final class MetagentModel: ObservableObject {
 
     @discardableResult
     func updateSkillIcon(path: String, pngData: Data) -> Bool {
-        runOperation(
+        guard confirmSkillSource(path) else { return false }
+        return runOperation(
             title: "Update skill icon",
             runningText: "Updating skill icon..."
         ) {
-            let report = try MetagentCore.updateSkillIcon(skillPath: path, pngData: pngData)
+            let report = try MetagentCore.updateSkillIcon(skillPath: path, pngData: pngData, ownershipConfirmed: true)
             return CommandOutcome(
                 succeeded: true,
                 lines: [
@@ -2049,9 +2065,9 @@ final class MetagentModel: ObservableObject {
         let issues = doctorIssues
         let mcp = mcpHealth
         let shouldBackfill = !hasAttemptedHistoryBackfill
-            || (historyBackfillAwaitingCompleteUsage && usage.isBackfillComplete)
+            || (historyBackfillAwaitingCompleteUsage && usage.localCoverageComplete)
         hasAttemptedHistoryBackfill = true
-        historyBackfillAwaitingCompleteUsage = !usage.isBackfillComplete
+        historyBackfillAwaitingCompleteUsage = !usage.localCoverageComplete
         hasCapturedHistory = true
         Task.detached(priority: .background) {
             if shouldBackfill {
@@ -2205,7 +2221,7 @@ final class MetagentModel: ObservableObject {
             return "No retained Codex sessions found"
         }
         if snapshot.isBackfillComplete {
-            return "Usage history current"
+            return snapshot.localCoverageComplete ? "Local usage current" : snapshot.coverageNote
         }
         let progress = snapshot.totalBytes > 0
             ? Double(snapshot.processedBytes) / Double(snapshot.totalBytes)

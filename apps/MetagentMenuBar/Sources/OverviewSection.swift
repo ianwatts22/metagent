@@ -14,11 +14,11 @@ func incompleteUsageProgressLabel(_ progress: Double) -> String {
 func overviewUsageCoverageCaveat(_ coverage: SkillUsageCoverage) -> String {
     switch coverage {
     case .complete:
-        return "Retained session history is fully indexed."
+        return "The latest extended local scan finished. Cloud activity is unverified."
     case let .updating(progress):
         return "A parser upgrade is rebuilding history and is \(incompleteUsageProgressLabel(progress)) complete, so this is provisional."
     case let .partial(progress):
-        return "Initial history indexing is \(incompleteUsageProgressLabel(progress)) complete, so this is provisional."
+        return "Local coverage is partial. File progress is \(incompleteUsageProgressLabel(progress)) and counts are provisional."
     case .unavailable:
         return "No retained session corpus is indexed, so absence of observed reads is not evidence a skill was never used."
     }
@@ -246,15 +246,14 @@ struct OverviewSection: View {
     }
 
     private var isUsageIndexed: Bool {
-        if case .unavailable = skillHealth.usageCoverage { return false }
-        return true
+        skillHealth.usageCoverage == .complete
     }
 
     /// The share leads because it is what the rate means; the raw counts follow
     /// quietly for anyone who wants to check the arithmetic.
     private func rateValue(_ count: Int, fraction: Double) -> SkillHealthValue {
         guard isUsageIndexed else {
-            return SkillHealthValue(primary: "—", trailing: "not indexed")
+            return SkillHealthValue(primary: "—", trailing: "limited evidence")
         }
         guard skillHealth.assessedSkillCount > 0 else {
             return SkillHealthValue(primary: "—", trailing: "none rated")
@@ -268,7 +267,7 @@ struct OverviewSection: View {
 
     private var ratedScopeHelp: String {
         guard isUsageIndexed else {
-            return "Usage is not indexed, so adoption rates are unavailable."
+            return "Adoption rates need a current extended local scan."
         }
         guard skillHealth.assessedSkillCount > 0 else {
             return "No installed skills in this scope are rated."
@@ -282,7 +281,7 @@ struct OverviewSection: View {
     private var unusedCard: SkillHealthCardModel {
         SkillHealthCardModel(
             id: "unused",
-            title: "Unused, last 30 days",
+            title: "No reads seen, 30 days",
             content: .value(rateValue(
                 skillHealth.unused30dSkillCount,
                 fraction: skillHealth.unused30dFraction
@@ -296,7 +295,7 @@ struct OverviewSection: View {
     private var neverUsedCard: SkillHealthCardModel {
         SkillHealthCardModel(
             id: "never-used",
-            title: "Never used",
+            title: "No local reads seen",
             content: .value(rateValue(
                 skillHealth.neverObservedSkillCount,
                 fraction: skillHealth.neverObservedFraction

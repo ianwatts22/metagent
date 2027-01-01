@@ -134,7 +134,7 @@ final class SkillInventoryStatsTests: XCTestCase {
             XCTAssertEqual(scripts.first { $0.relativePath == "scripts/inside.sh" }?.containment, .bundledSymlink)
         }
         XCTAssertEqual(project.skills.first { $0.path == nestedAlias.path }?.name, "renamed")
-        XCTAssertEqual(canonical.mutability, "editable")
+        XCTAssertEqual(canonical.mutability, "review")
         XCTAssertTrue(project.skills.filter { $0.location != "agents" }.allSatisfy { $0.mutability == "managed-read-only" })
     }
 

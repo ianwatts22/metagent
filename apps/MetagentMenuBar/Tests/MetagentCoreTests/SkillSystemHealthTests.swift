@@ -443,7 +443,8 @@ struct SkillSystemHealthTests {
             displayParserVersion: 15,
             targetParserVersion: 15,
             coverageStartedAt: "2026-01-01T00:00:00Z",
-            lastUpdatedAt: "2026-07-24T00:00:00Z"
+            lastUpdatedAt: "2026-07-24T00:00:00Z",
+            scan: .completeFixture
         )
     }
 }

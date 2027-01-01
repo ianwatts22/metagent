@@ -362,8 +362,8 @@ struct SkillReaderView: View {
                         }
                         .disabled(!row.canEditDocument || isSaving || isCheckingPortablePaths)
                         .help(row.canEditDocument
-                            ? (isEditing ? "Discard unsaved edits and return to the reader." : "Edit this local SKILL.md.")
-                            : "This skill is managed by \(row.skill.tableOriginText) and is read-only here.")
+                            ? (isEditing ? "Discard unsaved edits and return to the reader." : row.skill.editGuidance)
+                            : row.skill.editGuidance)
                     }
                 }
             }
@@ -586,7 +586,7 @@ struct SkillReaderView: View {
     }
 
     private func saveChanges() {
-        guard canSave, let original = document else { return }
+        guard canSave, let original = document, confirmSkillSource(currentSkillPath) else { return }
         let name = draftName
         let description = draftDescription
         let body = draftBody
@@ -601,7 +601,7 @@ struct SkillReaderView: View {
                         expectedRawText: original.rawText,
                         name: name,
                         description: description,
-                        bodyMarkdown: body
+                        bodyMarkdown: body, ownershipConfirmed: true
                     )
                 }.value
                 document = updated
@@ -639,12 +639,13 @@ struct SkillReaderView: View {
     }
 
     private func replacePersonalPaths() {
+        guard confirmSkillSource(currentSkillPath) else { return }
         let path = currentSkillPath
         isCheckingPortablePaths = true
         Task {
             do {
                 let report = try await Task.detached(priority: .userInitiated) {
-                    try MetagentCore.replacePersonalPathsWithTilde(at: path)
+                    try MetagentCore.replacePersonalPathsWithTilde(at: path, ownershipConfirmed: true)
                 }.value
                 actionMessage = "Replaced \(report.replacedOccurrenceCount) path reference(s) in \(report.updatedFiles.count) documentation file(s). Scripts and config files were left for manual review."
                 loadDocument()

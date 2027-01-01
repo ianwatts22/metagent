@@ -32,7 +32,7 @@ final class SkillDetailInventoryTests: XCTestCase {
         XCTAssertEqual(reads, [canonicalProjectPath(selected), canonicalProjectPath(selected)])
     }
 
-    func testCanonicalAliasOrderingRetainsTheMatchedNameVariantsNotTheRequestedName() throws {
+    func testExactProjectionWinsOverEarlierCanonicalAlias() throws {
         let root = try makeTemporaryRoot(prefix: "metagent-alias-detail")
         let selected = try bundle(root.appendingPathComponent(".agents/skills/demo"))
         try link(root.appendingPathComponent(".agents/skills/aaa"), to: selected)
@@ -42,19 +42,9 @@ final class SkillDetailInventoryTests: XCTestCase {
         let expected = try full(path: root.appendingPathComponent(".codex/skills/nested/renamed").path, root: root)
         XCTAssertEqual(detail, expected)
         XCTAssertEqual(detail.name, "document-name")
-        XCTAssertEqual(detail.locationLabel, ".agents")
+        XCTAssertEqual(detail.locationLabel, ".codex")
         XCTAssertEqual(detail.provenance?.representation, "projection")
-
-        // The first sorted canonical match is the agents alias "aaa". Its
-        // independent same-name source must still reduce clarity by 14 points.
-        let report = try ordinaryScan(root)
-        let match = try XCTUnwrap(report.projects.first?.skills.first)
-        XCTAssertEqual(match.name, "aaa")
-        let expectedScore = MetagentCore.scoreSkill(
-            match, variants: report.projects.flatMap(\.skills).filter { $0.name == "aaa" },
-            usage: nil, usageCoverageComplete: false, now: now
-        )
-        XCTAssertEqual(detail.score, expectedScore.score)
+        XCTAssertEqual(detail.provenance?.mutability, "managed-read-only")
     }
 
     func testDetailPreservesLocksDotagentsAndExternalCLIManagerEvidence() throws {
@@ -197,7 +187,7 @@ final class SkillDetailInventoryTests: XCTestCase {
         }
     }
 
-    func testSelectedDetailRetainsUsageCanonicalJoinAndIdentityFallback() throws {
+    func testSelectedDetailRequiresMatchingCanonicalUsagePath() throws {
         let root = try makeTemporaryRoot(prefix: "metagent-detail-usage")
         let selected = try bundle(root.appendingPathComponent(".agents/skills/demo"))
         for path in [selected.path, "/synthetic/missing/demo"] {
@@ -225,7 +215,7 @@ final class SkillDetailInventoryTests: XCTestCase {
                 readInventory: { inferred, _ in try self.ordinaryScan(inferred) }, loadUsage: { usage }
             )
             XCTAssertEqual(candidate, expected)
-            XCTAssertEqual(candidate.usage?.totalInvocations, 3)
+            XCTAssertEqual(candidate.usage?.totalInvocations, path == selected.path ? 3 : nil)
             XCTAssertEqual(usageLoads, 1)
         }
     }

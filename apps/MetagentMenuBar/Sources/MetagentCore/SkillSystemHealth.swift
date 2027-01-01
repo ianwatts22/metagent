@@ -277,7 +277,7 @@ private func preferredUsageSummary(
 
 private func healthCoverage(_ usage: SkillUsageSnapshot) -> SkillUsageCoverage {
     guard usage.totalFiles > 0 else { return .unavailable }
-    if usage.isBackfillComplete { return .complete }
+    if usage.localCoverageComplete { return .complete }
     let progress = usage.totalBytes > 0
         ? min(1, max(0, Double(usage.processedBytes) / Double(usage.totalBytes)))
         : 0

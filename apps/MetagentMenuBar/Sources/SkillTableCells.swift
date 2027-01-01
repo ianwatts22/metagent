@@ -564,6 +564,9 @@ struct SkillSourceIconCell: View {
             DotagentsSourceMark()
         case .skillsCLI:
             VercelSourceMark()
+        case .synced, .projectCopy:
+            Image(systemName: "arrow.triangle.2.circlepath")
+                .foregroundStyle(.secondary)
         case .externalCLI:
             Image(systemName: "terminal.fill")
                 .foregroundStyle(.secondary)

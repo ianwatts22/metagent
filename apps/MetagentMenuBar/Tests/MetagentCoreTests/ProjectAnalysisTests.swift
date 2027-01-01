@@ -640,7 +640,8 @@ final class ProjectAnalysisTests: XCTestCase {
             summaries: summaries, totalInvocations: 100, totalFiles: 2, completedFiles: 2,
             totalBytes: 200, processedBytes: 200, isBackfillComplete: true,
             isParserUpgradeBackfill: false, displayParserVersion: 1, targetParserVersion: 1,
-            coverageStartedAt: "2026-01-01T00:00:00Z", lastUpdatedAt: "2026-01-02T00:00:00Z"
+            coverageStartedAt: "2026-01-01T00:00:00Z", lastUpdatedAt: "2026-01-02T00:00:00Z",
+            scan: .completeFixture
         )
     }
 

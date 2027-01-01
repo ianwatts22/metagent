@@ -38,7 +38,7 @@ final class SkillPublicationRepositoryTests: XCTestCase {
     func testNewRepositorySupportsSelectedSkillMirroring() throws {
         try withHome { home in
             let setup = MetagentCore.prepareSkillPublicationRepository(home: home)
-            let source = home.appendingPathComponent("private-skills/example")
+            let source = home.appendingPathComponent(".agents/skills/example")
             try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
             try "---\nname: example\ndescription: A portable example skill.\n---\n\nHelp with examples.\n".write(
                 to: source.appendingPathComponent("SKILL.md"), atomically: true, encoding: .utf8)

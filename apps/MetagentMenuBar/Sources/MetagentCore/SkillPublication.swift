@@ -83,6 +83,7 @@ public struct SkillPublicationRecord: Codable, Equatable, Sendable, Identifiable
     public let skillName: String
     public let catalogID: String
     public let destinationName: String
+    public var sourceConfirmed: Bool?
     public var automaticMirroringEnabled: Bool
     public var state: SkillPublicationState
     public var lastMirroredHash: String?
@@ -319,7 +320,8 @@ public extension MetagentCore {
             .resolvingSymlinksInPath()
             .standardizedFileURL
         let destination = destinationName ?? source.lastPathComponent
-        guard isDirectPublicationSkill(source, in: allowedSourceRoot) else {
+        guard source.path == URL(fileURLWithPath: sourcePath).standardizedFileURL.path,
+              isDirectPublicationSkill(source, in: allowedSourceRoot) else {
             throw publicationError("Publish from a personal or project .agents/skills folder.")
         }
         guard isValidPublicationName(destination) else {
@@ -356,7 +358,7 @@ public extension MetagentCore {
             destinationName: destination
         )
         let previous = snapshot.records.first { $0.id == recordID }
-        let record = SkillPublicationRecord(
+        var record = SkillPublicationRecord(
             id: recordID,
             sourceCanonicalPath: source.path,
             skillName: skillName,
@@ -369,6 +371,7 @@ public extension MetagentCore {
             lastError: previous?.lastError,
             findings: previous?.findings ?? []
         )
+        record.sourceConfirmed = true
         if let index = snapshot.records.firstIndex(where: { $0.id == recordID }) {
             snapshot.records[index] = record
         } else {
@@ -487,7 +490,8 @@ public extension MetagentCore {
             let source = URL(fileURLWithPath: record.sourceCanonicalPath)
                 .resolvingSymlinksInPath()
                 .standardizedFileURL
-            guard isDirectPublicationSkill(source, in: allowedSourceRoot) else {
+            guard source.path == record.sourceCanonicalPath,
+                  isDirectPublicationSkill(source, in: allowedSourceRoot) else {
                 let finding = publicationFinding(
                     id: "source-outside-primary-root",
                     message: "The source is outside a canonical skills folder.",
@@ -506,6 +510,12 @@ public extension MetagentCore {
                 continue
             }
 
+            guard record.sourceConfirmed == true else {
+                snapshot.records[index].state = .updateBlocked
+                snapshot.records[index].lastError = "Review source ownership and re-enable mirroring to continue."
+                blocked.append(record.id)
+                continue
+            }
             let repository = URL(fileURLWithPath: catalog.localRepositoryPath)
             let rootUnchanged = repository.resolvingSymlinksInPath().standardizedFileURL.path
                 == repository.standardizedFileURL.path
@@ -543,6 +553,7 @@ public extension MetagentCore {
                         repository: repository,
                         skillsRelativePath: catalog.skillsRelativePath,
                         destinationName: record.destinationName,
+                        previousHash: record.lastMirroredHash,
                         expectedHash: sourceHash
                     )
                     snapshot.records[index].lastMirroredHash = sourceHash
@@ -642,7 +653,8 @@ public extension MetagentCore {
             .standardizedFileURL
         var findings: [SkillPublishFinding] = []
 
-        if !isDirectPublicationSkill(source, in: allowedSourceRoot) {
+        if source.path != URL(fileURLWithPath: sourcePath).standardizedFileURL.path
+            || !isDirectPublicationSkill(source, in: allowedSourceRoot) {
             findings.append(publicationFinding(
                 id: "source-outside-primary-root",
                 message: "The source is outside a canonical skills folder.",
@@ -677,6 +689,13 @@ public extension MetagentCore {
 
         let destination = repository.appendingPathComponent(skillsRelativePath)
             .appendingPathComponent(destinationName)
+        if (try? requireLocalSkill(source, confirmed: true)) == nil || isProtectedSkillLocation(destination)
+            || recognizedExternalSkillEvidence(name: destinationName, path: destination) != nil {
+            findings.append(publicationFinding(
+                id: "managed-skill", message: "The source or destination needs ownership review.",
+                remediation: "Use an unmanaged source you own and a separate publishing folder."
+            ))
+        }
         if !isUnsymlinkedDescendant(destination, of: repository) {
             findings.append(publicationFinding(
                 id: "linked-destination",
@@ -734,9 +753,10 @@ public extension MetagentCore {
             }
         }
 
-        let files: [SkillPublicationFile]
+        let sourceHash: String?
         do {
-            files = try publicationFiles(in: source, findings: &findings)
+            let files = try publicationFiles(in: source, findings: &findings)
+            sourceHash = findings.contains { $0.severity == .blocking } ? nil : try publicationContentHash(files)
         } catch {
             findings.append(publicationFinding(
                 id: "bundle-unreadable",
@@ -758,10 +778,9 @@ public extension MetagentCore {
         let status: SkillPublishReadinessStatus = findings.contains {
             $0.severity == .blocking
         } ? .blocked : .ready
-        let sourceHash = status == .ready ? publicationContentHash(files) : nil
         return SkillPublishReadiness(
             status: status,
-            sourceHash: sourceHash,
+            sourceHash: status == .ready ? sourceHash : nil,
             findings: findings.sorted {
                 ($0.relativePath ?? "", $0.id) < ($1.relativePath ?? "", $1.id)
             }
@@ -774,6 +793,7 @@ private func mirrorSkillPublication(
     repository: URL,
     skillsRelativePath: String,
     destinationName: String,
+    previousHash: String?,
     expectedHash: String
 ) throws {
     let repository = repository.standardizedFileURL
@@ -819,8 +839,13 @@ private func mirrorSkillPublication(
         throw publicationError("The publication destination changed while staging the skill.")
     }
 
+    try requireLocalSkill(source, confirmed: true)
     do {
         if fileManager.fileExists(atPath: destination.path) {
+            guard let current = publicationDirectoryHash(destination), current == previousHash || current == expectedHash else {
+                throw publicationError("The destination has independent changes. Review and move them aside before mirroring.")
+            }
+            if current == expectedHash { return }
             try fileManager.moveItem(at: destination, to: backup)
             movedDestinationToBackup = true
         }
@@ -854,7 +879,7 @@ private func validateStagedPublication(_ stage: URL, expectedHash: String) throw
           let text = try? String(contentsOf: skillFile, encoding: .utf8),
           hasPublishableSkillFrontmatter(text),
           !findings.contains(where: { $0.severity == .blocking }),
-          publicationContentHash(stagedFiles) == expectedHash
+          try publicationContentHash(stagedFiles) == expectedHash
     else {
         throw publicationError(
             "The staged skill changed or failed safety checks; the last safe public copy was retained."
@@ -915,6 +940,7 @@ private func collectPublicationFiles(
         let relativePath = relativeDirectory.isEmpty
             ? name
             : "\(relativeDirectory)/\(name)"
+        if name == ".DS_Store", isRegularPublicationFile(entry) { continue }
         if publicationSkippedNames.contains(name) {
             findings.append(SkillPublishFinding(
                 id: "excluded-generated-content:\(relativePath)",
@@ -1037,10 +1063,10 @@ func inspectPublicationContent(
     }
 }
 
-private func publicationContentHash(_ files: [SkillPublicationFile]) -> String {
+private func publicationContentHash(_ files: [SkillPublicationFile]) throws -> String {
     var hash = SHA256()
     for file in files {
-        let data = (try? Data(contentsOf: file.sourceURL)) ?? Data()
+        let data = try Data(contentsOf: file.sourceURL)
         var pathLength = UInt64(file.relativePath.utf8.count).bigEndian
         var dataLength = UInt64(data.count).bigEndian
         withUnsafeBytes(of: &pathLength) { hash.update(data: Data($0)) }
@@ -1057,11 +1083,11 @@ private func publicationDirectoryHash(_ directory: URL) -> String? {
     guard fileManager.fileExists(atPath: directory.path) else { return nil }
     var findings: [SkillPublishFinding] = []
     guard let files = try? publicationFiles(in: directory, findings: &findings),
-          !findings.contains(where: { $0.severity == .blocking })
+          findings.isEmpty
     else {
         return nil
     }
-    return publicationContentHash(files)
+    return try? publicationContentHash(files)
 }
 
 func hasPublishableSkillFrontmatter(_ text: String) -> Bool {

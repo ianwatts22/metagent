@@ -22,7 +22,9 @@ import Testing
 @Test func skillTableUsageSignatureTracksVisibleUsageInputs() throws {
     let initial = try usageSnapshot(summaryInvocations: 1, isBackfillComplete: false)
     let changedSummary = try usageSnapshot(summaryInvocations: 2, isBackfillComplete: false)
-    let completed = try usageSnapshot(summaryInvocations: 1, isBackfillComplete: true)
+    let limited = try usageSnapshot(isBackfillComplete: true)
+    let completed = try usageSnapshot(isBackfillComplete: true, scanStatus: "current")
+    #expect(SkillTableUsageSignature(initial) == SkillTableUsageSignature(limited))
 
     #expect(SkillTableUsageSignature(initial) != SkillTableUsageSignature(changedSummary))
     #expect(SkillTableUsageSignature(initial) != SkillTableUsageSignature(completed))
@@ -141,6 +143,7 @@ private func usageSnapshot(
     summaryInvocations: Int = 1,
     includesSummary: Bool = true,
     isBackfillComplete: Bool = false,
+    scanStatus: String = "limited",
     processedBytes: Int64 = 0,
     completedFiles: Int = 0,
     lastUpdatedAt: String? = nil
@@ -173,7 +176,18 @@ private func usageSnapshot(
       "totalBytes": 10000,
       "processedBytes": \(processedBytes),
       "isBackfillComplete": \(isBackfillComplete),
-      "isParserUpgradeBackfill": true,
+      "isParserUpgradeBackfill": false,
+      "scan": {
+        "status": "\(scanStatus)",
+        "includesClaude": true,
+        "includesCompressedArchives": \(scanStatus == "current"),
+        "customRoots": false,
+        "missingRootCount": 0,
+        "retainedFilesOutsideScan": 0,
+        "warningCount": 0,
+        "skippedRecords": false,
+        "cloudCoverage": "untested"
+      },
       "displayParserVersion": 16,
       "targetParserVersion": 17,
       "coverageStartedAt": "2026-08-01T00:00:00Z",

@@ -25,6 +25,10 @@ final class ProjectSkillSyncTests: XCTestCase {
 
         let report = try MetagentCore.applyProjectSkillSync(plan)
         XCTAssertEqual(report.copiedNames, ["chosen"])
+        let copy = try XCTUnwrap(try readProjectSkills(root: fixture.project).skills.first)
+        XCTAssertEqual(copy.manager, "metagent")
+        XCTAssertEqual(copy.source, "~/.agents/skills/chosen")
+        XCTAssertThrowsError(try MetagentCore.replacePersonalPathsWithTilde(at: copy.path, ownershipConfirmed: true))
         XCTAssertEqual(try Data(contentsOf: fixture.destination("chosen/assets/icon.bin")), icon)
         XCTAssertEqual(try Data(contentsOf: fixture.destination("chosen/scripts/run.sh")), try Data(contentsOf: script))
         XCTAssertEqual((try FileManager.default.attributesOfItem(atPath: fixture.destination("chosen/scripts/run.sh").path)[.posixPermissions] as? NSNumber)?.intValue, 0o755)
@@ -63,6 +67,22 @@ final class ProjectSkillSyncTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.destination("first/old.md").path))
         XCTAssertEqual(try Data(contentsOf: fixture.destination("second/SKILL.md")), secondBefore)
         XCTAssertTrue(try String(contentsOf: fixture.manifest, encoding: .utf8).contains("second"))
+    }
+
+    func testCopiedInstallerMarkerDiffersFromAnIndependentInstallerClaim() throws {
+        let fixture = try ProjectSyncFixture()
+        defer { fixture.remove() }
+        let source = try fixture.skill("copied")
+        _ = try fixture.skill("local")
+        try fixture.write(".ardia-skill", in: source, data: Data("{}".utf8))
+        _ = try MetagentCore.applyProjectSkillSync(fixture.preview(["copied", "local"]))
+        XCTAssertEqual(try fixture.preview(["copied"]).items.first?.action, .unchanged)
+        let destination = fixture.destination("copied")
+        XCTAssertEqual(SkillOwnership(root: fixture.project).evidence(for: destination, scope: "project").manager, "metagent")
+        try fixture.write("new.md", in: source, data: Data("Update".utf8))
+        XCTAssertEqual(try MetagentCore.applyProjectSkillSync(fixture.preview(["copied"])).updatedNames, ["copied"])
+        try fixture.write(".ardia-skill", in: fixture.destination("local"), data: Data("{}".utf8))
+        XCTAssertEqual(try fixture.preview(["local"]).items.first?.action, .blocked)
     }
 
     func testUnknownExistingAndEditedProjectSkillsStayUntouched() throws {

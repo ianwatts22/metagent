@@ -117,7 +117,7 @@ final class SkillRemovalRoutingTests: XCTestCase {
         let plan = try XCTUnwrap(outcome.plan)
         XCTAssertEqual(plan.method, .canonical)
         XCTAssertEqual(plan.manager, "local")
-        XCTAssertEqual(plan.mutability, "editable")
+        XCTAssertEqual(plan.mutability, "review")
         XCTAssertNil(plan.command)
         XCTAssertTrue(plan.applySupported)
         XCTAssertEqual(plan.targetID, target.id)

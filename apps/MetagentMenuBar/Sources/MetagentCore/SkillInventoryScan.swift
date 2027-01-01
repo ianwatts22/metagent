@@ -72,7 +72,7 @@ func canonicalSkillOwnership(
             originKind: isLocalPath ? "dotagents-local" : "dotagents-managed",
             manager: "dotagents",
             authority: dotagents.source,
-            mutability: isLocalPath ? "editable" : "managed-read-only",
+            mutability: "managed-read-only",
             source: dotagents.source,
             sourceType: dotagents.isLocked ? "dotagents-lock" : "dotagents-config",
             sourceURL: isLocalPath
@@ -85,7 +85,7 @@ func canonicalSkillOwnership(
         originKind: scope == "global" ? "user-local" : "project-local",
         manager: "local",
         authority: "unknown",
-        mutability: "editable",
+        mutability: "review",
         source: nil,
         sourceType: "local",
         sourceURL: nil,
@@ -466,8 +466,7 @@ func readProjectSkills(
     readStats: @escaping (URL) -> SkillStats = skillStats
 ) throws -> SkillProject {
     let agentsSkillsDir = root.appendingPathComponent(".agents").appendingPathComponent("skills")
-    let skillLock = readProjectSkillLocks(root: root)
-    let dotagentsSkills = readDotagentsSkills(root: root)
+    let ownership = SkillOwnership(root: root)
     let scope = canonicalProjectPath(root) == canonicalProjectPath(homeURL()) ? "global" : "project"
     var validSkills: [String] = []
     var inventory: [SkillInventoryItem] = []
@@ -480,8 +479,7 @@ func readProjectSkills(
 
     readAgentsSkills(
         skillsDir: agentsSkillsDir,
-        skillLock: skillLock,
-        dotagentsSkills: dotagentsSkills,
+        owners: ownership,
         scope: scope,
         validSkills: &validSkills,
         inventory: &inventory,
@@ -489,6 +487,17 @@ func readProjectSkills(
         hiddenSkillDirs: &hiddenSkillDirs,
         statsCache: &statsCache
     )
+
+    let synced = agentsSkillsDir.appendingPathComponent("synced")
+    if !isSymlink(synced), !isSymlink(agentsSkillsDir), !isSymlink(agentsSkillsDir.deletingLastPathComponent()),
+       !fileManager.fileExists(atPath: synced.appendingPathComponent("SKILL.md").path) {
+        for profile in skillContainerEntries(at: synced) ?? [] where !profile.lastPathComponent.hasPrefix(".")
+            && !isSymlink(profile) {
+            collectInventorySkills(dir: profile, location: "synced", scope: scope, depth: 0, maxDepth: 0,
+                                   symlinkedContainer: false, canonicalAgents: [:],
+                                   inventory: &inventory, statsCache: &statsCache)
+        }
+    }
 
     let canonicalAgents = Dictionary(
         inventory.lazy
@@ -526,8 +535,7 @@ func readProjectSkills(
 
 func readAgentsSkills(
     skillsDir: URL,
-    skillLock: [String: SkillLockEntry],
-    dotagentsSkills: [String: DotagentsSkillEntry],
+    owners: SkillOwnership,
     scope: String,
     validSkills: inout [String],
     inventory: inout [SkillInventoryItem],
@@ -555,22 +563,9 @@ func readAgentsSkills(
         }
 
         validSkills.append(name)
-        let lockEntry = skillLock[name]
-        let recordedDotagentsEntry = dotagentsSkills[name]
-        // dotagents `sync` adopts an existing local skill by recording a path
-        // back to its own install directory. That is reconciliation state, not
-        // lifecycle ownership. Only a distinct source is manager evidence.
-        let dotagentsEntry = recordedDotagentsEntry.flatMap { entryEvidence in
-            dotagentsPathSource(entryEvidence.source, projectRoot: projectRoot(for: skillsDir), resolvesTo: entry)
-                ? nil
-                : entryEvidence
-        }
+        let lockEntry = owners.locks?[name]
         let projection = symlinkedContainer || isSymlink(entry)
-        let ownership = canonicalSkillOwnership(
-            scope: scope,
-            skillLock: lockEntry,
-            dotagents: dotagentsEntry
-        )
+        let ownership = owners.evidence(for: entry, scope: scope)
         let canonicalPath = canonicalProjectPath(entry)
         inventory.append(makeSkillItem(
             name: name,
@@ -638,12 +633,13 @@ func collectInventorySkills(
             let canonicalPath = canonicalProjectPath(entry)
             let projection = symlinkedContainer || isSymlink(entry)
             let inherited = projection ? canonicalAgents[canonicalPath] : nil
-            let isSystem = entry.pathComponents.contains(".system")
-            let manager = inherited?.manager ?? location
-            let authority = inherited?.authority
-                ?? (isSystem ? "codex-system" : "\(location)-installed")
-            let originKind = inherited?.originKind
-                ?? (isSystem ? "codex-system" : "\(location)-installed")
+            let isSystem = location == "codex" && entry.path.contains("/.codex/skills/.system/")
+            let synced = location == "synced"
+            let signature = recognizedExternalSkillEvidence(name: name, path: entry)
+            let owner = isSystem || synced ? nil : inherited
+            let manager = isSystem ? "codex" : synced ? "synced" : owner?.manager ?? signature?.manager ?? "unknown"
+            let authority = isSystem ? "codex-system" : synced ? "profile-sync" : owner?.authority ?? signature?.authority ?? "unknown"
+            let originKind = isSystem ? "codex-system" : synced ? "synced-profile" : owner?.originKind ?? signature?.originKind ?? "\(location)-local"
             inventory.append(makeSkillItem(
                 name: name,
                 path: entry,
@@ -652,12 +648,12 @@ func collectInventorySkills(
                 scope: isSystem ? "system" : scope,
                 manager: manager,
                 authority: authority,
-                mutability: "managed-read-only",
+                mutability: manager == "unknown" && !projection ? "review" : "managed-read-only",
                 representation: projection ? "projection" : "canonical",
                 canonicalPath: canonicalPath,
                 origin: nil,
                 symlinkedContainer: symlinkedContainer,
-                inherited: inherited,
+                inherited: owner,
                 precomputedStats: statsCache.stats(for: canonicalPath)
             ))
             continue
@@ -698,13 +694,7 @@ func makeSkillItem(
     precomputedStats: SkillStats? = nil
 ) -> SkillInventoryItem {
     let stats = precomputedStats ?? skillStats(path)
-    let recognizedEvidence = recognizedExternalSkillEvidence(
-        name: name,
-        path: path,
-        currentManager: evidence?.manager ?? manager
-    )
-    let resolvedEvidence = recognizedEvidence ?? evidence
-    let resolvedOriginKind = resolvedEvidence?.originKind ?? originKind
+    let resolvedOriginKind = evidence?.originKind ?? originKind
     return SkillInventoryItem(
         name: name,
         description: stats.description,
@@ -713,17 +703,17 @@ func makeSkillItem(
         locationLabel: ".\(location)",
         originKind: resolvedOriginKind,
         scope: scope,
-        manager: resolvedEvidence?.manager ?? manager,
-        authority: resolvedEvidence?.authority ?? authority,
+        manager: evidence?.manager ?? manager,
+        authority: evidence?.authority ?? authority,
         mutability: representation == "projection"
             ? "managed-read-only"
-            : (resolvedEvidence?.mutability ?? mutability),
+            : (evidence?.mutability ?? mutability),
         representation: representation,
         canonicalPath: canonicalPath,
-        source: resolvedEvidence?.source ?? origin?.source ?? inherited?.source,
-        sourceType: resolvedEvidence?.sourceType ?? origin?.sourceType ?? inherited?.sourceType,
-        sourceURL: resolvedEvidence?.sourceURL ?? origin?.sourceUrl ?? inherited?.sourceURL,
-        ref: resolvedEvidence?.ref ?? origin?.ref ?? inherited?.ref,
+        source: evidence?.source ?? origin?.source ?? inherited?.source,
+        sourceType: evidence?.sourceType ?? origin?.sourceType ?? inherited?.sourceType,
+        sourceURL: evidence?.sourceURL ?? origin?.sourceUrl ?? inherited?.sourceURL,
+        ref: evidence?.ref ?? origin?.ref ?? inherited?.ref,
         installedAt: origin?.installedAt ?? inherited?.installedAt,
         updatedAt: (MetagentCore.skillUpdateDate(origin?.updatedAt) != nil ? origin?.updatedAt : nil)
             ?? (MetagentCore.skillUpdateDate(inherited?.updatedAt) != nil ? inherited?.updatedAt : nil)
@@ -760,11 +750,17 @@ func makeSkillItem(
 
 func recognizedExternalSkillEvidence(
     name: String,
-    path: URL,
-    currentManager: String
+    path: URL
 ) -> SkillOriginEvidence? {
-    guard currentManager == "local" else { return nil }
     let skillPath = path.appendingPathComponent("SKILL.md")
+    let marker = path.appendingPathComponent(".ardia-skill")
+    if fileManager.fileExists(atPath: marker.path) || isSymlink(marker) {
+        return .managed("external-cli", "Ardia")
+    }
+    if name.lowercased() == "rex", let text = try? String(contentsOf: skillPath, encoding: .utf8),
+       text.contains("rex-stub:") || text.contains("rex skill setup") {
+        return .managed("external-cli", "Rex")
+    }
     guard name == "impeccable",
           fileManager.fileExists(atPath: path.appendingPathComponent("scripts/context.mjs").path),
           fileManager.fileExists(atPath: path.appendingPathComponent("reference/hooks.md").path),
@@ -1114,7 +1110,7 @@ func folderKind(
     if symlinkedContainer || isSymlink(path) {
         return "symlinked"
     }
-    if path.pathComponents.contains(".system") {
+    if originKind == "codex-system" {
         return "system"
     }
     if location == "agents", originKind == "npx-skills" {
@@ -1123,7 +1119,7 @@ func folderKind(
     if location == "agents", originKind.hasPrefix("dotagents") {
         return originKind
     }
-    if location == "agents", originKind == "external-cli" {
+    if ["external-cli", "synced-profile", "metagent", "unknown"].contains(originKind) {
         return originKind
     }
     if location == "agents", originKind.hasSuffix("-local") {
@@ -1283,10 +1279,10 @@ func hasObsoleteCodexProjections(_ project: SkillProject) -> Bool {
 func obsoleteCodexProjectionURLs(_ project: SkillProject) -> [URL] {
     let projectRoot = URL(fileURLWithPath: project.root).standardizedFileURL
     let canonicalAgentPaths = Set(project.skills.lazy
-        .filter { $0.location == "agents" }
+        .filter { $0.location == "agents" && $0.manager == "local" && $0.representation == "canonical" }
         .map(\.canonicalPath))
     return project.skills.compactMap { skill in
-        guard skill.location == "codex",
+        guard skill.location == "codex", skill.scope != "system",
               skill.representation == "projection",
               !skill.symlinkedContainer,
               canonicalAgentPaths.contains(skill.canonicalPath)
