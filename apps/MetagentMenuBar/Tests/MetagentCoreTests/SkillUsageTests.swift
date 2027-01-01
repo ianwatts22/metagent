@@ -363,7 +363,10 @@ final class SkillUsageTests: XCTestCase {
 
         let refreshed = try MetagentCore.refreshSkillUsage(options: fixture.options)
 
-        XCTAssertEqual(refreshed.snapshot, initial.snapshot)
+        var unchanged = refreshed.snapshot
+        XCTAssertEqual(unchanged.scan?.status, initial.snapshot.scan?.status)
+        unchanged.scan = initial.snapshot.scan // A repeat check advances checkedAt.
+        XCTAssertEqual(unchanged, initial.snapshot)
         XCTAssertEqual(try Data(contentsOf: target), sentinel)
         XCTAssertEqual(
             MetagentCore.loadCachedSkillUsageSnapshot(databasePath: fixture.database.path),
@@ -394,7 +397,10 @@ final class SkillUsageTests: XCTestCase {
             .posixPermissions
         ] as? NSNumber
 
-        XCTAssertEqual(refreshed.snapshot, initial.snapshot)
+        var unchanged = refreshed.snapshot
+        XCTAssertEqual(unchanged.scan?.status, initial.snapshot.scan?.status)
+        unchanged.scan = initial.snapshot.scan // A repeat check advances checkedAt.
+        XCTAssertEqual(unchanged, initial.snapshot)
         XCTAssertEqual(permissions?.intValue, 0o644)
         XCTAssertEqual(
             MetagentCore.loadCachedSkillUsageSnapshot(databasePath: fixture.database.path),
