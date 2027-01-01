@@ -330,6 +330,7 @@ private struct UsageSourceMetadata {
 
 
 private struct UsageSourceCheckpoint: Sendable {
+    var retainedOnly = false
     var offset: Int64
     var fileSize: Int64
     var modifiedAt: Double
@@ -2922,6 +2923,17 @@ private final class SkillUsageStore {
         try createSchema(db)
         try exec(db, "BEGIN IMMEDIATE;")
         do {
+            if source.checkpoint?.retainedOnly == true {
+                for table in [skillUsageEventsTable, agentRunsTable] {
+                    var statement: OpaquePointer?
+                    try prepare(db, "DELETE FROM \(table) WHERE source_path = ?", &statement)
+                    defer { sqlite3_finalize(statement) }
+                    bind(statement, 1, source.path)
+                    guard sqlite3_step(statement) == SQLITE_DONE else {
+                        throw databaseError(db, "replace retained history")
+                    }
+                }
+            }
             var added = 0
             for event in result.events {
                 var statement: OpaquePointer?
@@ -3035,21 +3047,23 @@ private final class SkillUsageStore {
         try createSchema(db)
         var statement: OpaquePointer?
         try prepare(db, """
-        SELECT path, byte_offset, file_size, modified_at, file_identity, prefix_fingerprint
+        SELECT path, byte_offset, file_size, modified_at, file_identity, prefix_fingerprint, parser_version
         FROM skill_usage_sources
-        WHERE parser_version = ?;
+        WHERE parser_version IN (0, ?);
         """, &statement)
         defer { sqlite3_finalize(statement) }
         sqlite3_bind_int(statement, 1, Int32(skillUsageParserVersion))
         var checkpoints: [String: UsageSourceCheckpoint] = [:]
         while sqlite3_step(statement) == SQLITE_ROW {
-            checkpoints[text(statement, 0)] = UsageSourceCheckpoint(
+            let path = text(statement, 0)
+            checkpoints[path] = UsageSourceCheckpoint(
                 offset: sqlite3_column_int64(statement, 1),
                 fileSize: sqlite3_column_int64(statement, 2),
                 modifiedAt: sqlite3_column_double(statement, 3),
                 fileIdentity: text(statement, 4),
                 prefixFingerprint: text(statement, 5)
             )
+            if sqlite3_column_int(statement, 6) == 0 { checkpoints[path]?.retainedOnly = true }
         }
         return checkpoints
     }
@@ -3265,37 +3279,51 @@ private final class SkillUsageStore {
         values["includes_claude"] = options.includeClaude ? "1" : "0"
         values["custom_roots"] = options.sessionRoots.isEmpty ? "0" : "1"
         values["missing_roots"] = String(missingRoots)
-        values["outside_scan"] = String(outsideScan)
         values["scan_warnings"] = String(warnings.count)
         if warnings.contains(where: { $0.hasPrefix("Skipped oversized") }) { values["skipped_records"] = "1" }
         let clean = progress.isComplete && warnings.isEmpty && metadata["skipped_records"] != "1"
-        if clean, outsideScan == 0, options.includeClaude, options.includeCompressedArchives, options.sessionRoots.isEmpty {
-            values["last_extended_scan_at"] = now
-        }
         try exec(db, "BEGIN IMMEDIATE;")
         do {
+            var retained = outsideScan
+            if progress.isComplete, try previousGenerationExists(db) {
+                retained += try retainUnavailableHistory(db)
+                try dropPreviousGeneration(db)
+            }
+            values["outside_scan"] = String(retained)
+            if clean, retained == 0, options.includeClaude, options.includeCompressedArchives, options.sessionRoots.isEmpty {
+                values["last_extended_scan_at"] = now
+            }
             for (key, value) in values where metadata[key] != value {
                 try upsertMetadata(db, key: key, value: value)
-            }
-            if clean, outsideScan == 0, try previousGenerationExists(db) {
-                let old = try loadMetadata(db, table: previousSkillUsageMetadataTable)
-                let needsClaude = try old["includes_claude"] == "1"
-                    || (scalarInt(db, "SELECT EXISTS(SELECT 1 FROM \(previousSkillUsageSourcesTable) WHERE file_identity LIKE 'claude:%')")) > 0
-                let needsArchives = try old["includes_archives"] == "1"
-                    || (scalarInt(db, "SELECT EXISTS(SELECT 1 FROM \(previousSkillUsageSourcesTable) WHERE path LIKE '%.zst')")) > 0
-                let lostSources = try scalarInt(db, """
-                    SELECT EXISTS(SELECT 1 FROM \(previousSkillUsageSourcesTable) prior
-                      WHERE NOT EXISTS(SELECT 1 FROM \(skillUsageSourcesTable) fresh WHERE fresh.path = prior.path))
-                    """)
-                if lostSources == 0, !needsClaude || options.includeClaude, !needsArchives || options.includeCompressedArchives {
-                    try dropPreviousGeneration(db)
-                }
             }
             try exec(db, "COMMIT;")
         } catch {
             try? exec(db, "ROLLBACK;")
             throw error
         }
+    }
+
+    // Keep observations from missing sources, never their old parser cursors.
+    // A zero-version entry tracks the gap until a successful read replaces it.
+    private func retainUnavailableHistory(_ db: OpaquePointer?) throws -> Int {
+        for (current, previous) in [(skillUsageEventsTable, previousSkillUsageEventsTable),
+                                    (agentRunsTable, previousAgentRunsTable)] {
+            guard try tableExists(db, previous) else { continue }
+            try exec(db, """
+                INSERT OR IGNORE INTO \(current)
+                SELECT prior.* FROM \(previous) prior
+                WHERE NOT EXISTS (SELECT 1 FROM skill_usage_sources WHERE path = prior.source_path);
+                """)
+        }
+        try exec(db, """
+            INSERT OR IGNORE INTO skill_usage_sources
+              (path, byte_offset, file_size, modified_at, session_id, cwd, turn_id,
+               coverage_started_at, parser_version, updated_at)
+            SELECT prior.path, 0, 0, 0, '', '', '', prior.coverage_started_at, 0, datetime('now')
+            FROM \(previousSkillUsageSourcesTable) prior
+            WHERE prior.path IN (SELECT source_path FROM skill_usage_events UNION SELECT source_path FROM agent_runs);
+            """)
+        return Int(sqlite3_changes(db))
     }
 
     @discardableResult

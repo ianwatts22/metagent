@@ -246,7 +246,8 @@ func improvementPrompt(paths: [String]) -> String {
     Please review and improve the following skill(s):
     \(pathList)
 
-    Use the applicable skill-authoring guidance. Improve trigger precision, clarity, progressive disclosure, and safety while preserving each skill's intended scope and manager ownership. Validate the edited canonical source.
+    Check symlinks, installer records and Git history first. Edit only confirmed, user-owned sources. For managed or uncertain copies, suggest an upstream change or an exception in the owning AGENTS.md and leave the copy alone.
+    Use the applicable skill-authoring guidance. Improve trigger precision, clarity, progressive disclosure and safety. Validate any changes.
     """
 }
 

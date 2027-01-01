@@ -209,7 +209,9 @@ supports the `skills list --unused` filter. A limited, partial, stale, failed,
 updating, unknown or unavailable scan suppresses that shortlist. A check older
 than 24 hours is stale. `scan.checked_at` tracks checks even when data did not
 change. `scan.last_extended_scan_at` preserves the last clean extended scan.
-Older indexes have unknown scope until refreshed. Skipped oversized records
+Older indexes have unknown scope until refreshed. After a parser upgrade, the
+rebuilt index keeps observations from unavailable files and marks coverage
+partial. Returning files are read again from the beginning. Skipped oversized records
 remain a coverage caveat for that parser generation. Cloud coverage is untested.
 Read errors propagate to the caller. The menu bar app refreshes while running.
 For a headless Mac, schedule the same incremental command at login or periodically.

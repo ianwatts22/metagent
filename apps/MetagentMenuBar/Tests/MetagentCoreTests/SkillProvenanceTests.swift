@@ -130,6 +130,11 @@ final class SkillProvenanceTests: XCTestCase {
         let inventoried = try XCTUnwrap(try scan(root).projects.first?.skills.first)
         XCTAssertEqual(inventoried.iconSmallPath, report.iconPath)
         XCTAssertEqual(inventoried.iconLargePath, report.iconPath)
+
+        let invalid = Data([0xff, 0xfe, 0x80])
+        try invalid.write(to: URL(fileURLWithPath: report.metadataPath))
+        XCTAssertThrowsError(try MetagentCore.updateSkillIcon(skillPath: skill.path, pngData: png, ownershipConfirmed: true))
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: report.metadataPath)), invalid)
     }
 
     func testUpdateSkillIconRejectsMalformedPNG() throws {

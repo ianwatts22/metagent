@@ -77,11 +77,16 @@ public enum MetagentCore {
                 NSLocalizedDescriptionKey: "The icon or metadata destination is symlinked outside the skill."
             ])
         }
+        let existing: String
+        do {
+            existing = try String(contentsOf: metadata, encoding: .utf8)
+        } catch CocoaError.fileReadNoSuchFile {
+            existing = ""
+        }
         try fileManager.createDirectory(at: assets, withIntermediateDirectories: true)
         try fileManager.createDirectory(at: agents, withIntermediateDirectories: true)
         try pngData.write(to: icon, options: .atomic)
 
-        let existing = (try? String(contentsOf: metadata, encoding: .utf8)) ?? ""
         let updated = upsertSkillIconMetadata(existing, iconPath: "assets/metagent-icon.png")
         try updated.write(to: metadata, atomically: true, encoding: .utf8)
         return SkillIconUpdateReport(
