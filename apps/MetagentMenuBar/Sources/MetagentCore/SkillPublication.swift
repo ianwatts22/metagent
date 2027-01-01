@@ -753,9 +753,10 @@ public extension MetagentCore {
             }
         }
 
-        let files: [SkillPublicationFile]
+        let sourceHash: String?
         do {
-            files = try publicationFiles(in: source, findings: &findings)
+            let files = try publicationFiles(in: source, findings: &findings)
+            sourceHash = findings.contains { $0.severity == .blocking } ? nil : try publicationContentHash(files)
         } catch {
             findings.append(publicationFinding(
                 id: "bundle-unreadable",
@@ -777,10 +778,9 @@ public extension MetagentCore {
         let status: SkillPublishReadinessStatus = findings.contains {
             $0.severity == .blocking
         } ? .blocked : .ready
-        let sourceHash = status == .ready ? publicationContentHash(files) : nil
         return SkillPublishReadiness(
             status: status,
-            sourceHash: sourceHash,
+            sourceHash: status == .ready ? sourceHash : nil,
             findings: findings.sorted {
                 ($0.relativePath ?? "", $0.id) < ($1.relativePath ?? "", $1.id)
             }
@@ -879,7 +879,7 @@ private func validateStagedPublication(_ stage: URL, expectedHash: String) throw
           let text = try? String(contentsOf: skillFile, encoding: .utf8),
           hasPublishableSkillFrontmatter(text),
           !findings.contains(where: { $0.severity == .blocking }),
-          publicationContentHash(stagedFiles) == expectedHash
+          try publicationContentHash(stagedFiles) == expectedHash
     else {
         throw publicationError(
             "The staged skill changed or failed safety checks; the last safe public copy was retained."
@@ -940,6 +940,7 @@ private func collectPublicationFiles(
         let relativePath = relativeDirectory.isEmpty
             ? name
             : "\(relativeDirectory)/\(name)"
+        if name == ".DS_Store", isRegularPublicationFile(entry) { continue }
         if publicationSkippedNames.contains(name) {
             findings.append(SkillPublishFinding(
                 id: "excluded-generated-content:\(relativePath)",
@@ -1062,10 +1063,10 @@ func inspectPublicationContent(
     }
 }
 
-private func publicationContentHash(_ files: [SkillPublicationFile]) -> String {
+private func publicationContentHash(_ files: [SkillPublicationFile]) throws -> String {
     var hash = SHA256()
     for file in files {
-        let data = (try? Data(contentsOf: file.sourceURL)) ?? Data()
+        let data = try Data(contentsOf: file.sourceURL)
         var pathLength = UInt64(file.relativePath.utf8.count).bigEndian
         var dataLength = UInt64(data.count).bigEndian
         withUnsafeBytes(of: &pathLength) { hash.update(data: Data($0)) }
@@ -1086,7 +1087,7 @@ private func publicationDirectoryHash(_ directory: URL) -> String? {
     else {
         return nil
     }
-    return publicationContentHash(files)
+    return try? publicationContentHash(files)
 }
 
 func hasPublishableSkillFrontmatter(_ text: String) -> Bool {

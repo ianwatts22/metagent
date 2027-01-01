@@ -2095,6 +2095,39 @@ final class SkillUsageTests: XCTestCase {
         XCTAssertEqual(restored.snapshot.scan?.retainedFilesOutsideScan, 0)
     }
 
+    func testParserUpgradeKeepsHistoryBeyondAnInterruptedCheckpoint() throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let skill = try fixture.makeSkill(at: "workspace/.agents/skills/demo", name: "demo")
+        let original = fixture.sessions.appendingPathComponent("rollout-original.jsonl")
+        try fixture.write([
+            fixture.line(type: "session_meta", payload: ["id": "original", "cwd": fixture.root.path]),
+            fixture.toolCall(callID: "read", command: "cat \(skill.path)")
+        ], to: original)
+        XCTAssertEqual(try MetagentCore.refreshSkillUsage(options: fixture.options).snapshot.totalInvocations, 1)
+        try fixture.executeSQL("UPDATE skill_usage_metadata SET value = '13' WHERE key = 'parser_version'")
+        var bounded = fixture.options
+        bounded.maxBytes = 1
+        let started = try MetagentCore.refreshSkillUsage(options: bounded)
+        XCTAssertTrue(started.hasMore)
+        XCTAssertGreaterThan(started.bytesRead, 0)
+
+        let parked = fixture.root.appendingPathComponent("parked.jsonl")
+        try FileManager.default.moveItem(at: original, to: parked)
+        try fixture.write([
+            fixture.line(type: "session_meta", payload: ["id": "another", "cwd": fixture.root.path]),
+            fixture.toolCall(callID: "new", command: "cat \(skill.path)")
+        ], to: fixture.sessions.appendingPathComponent("rollout-another.jsonl"))
+        let rebuilt = try MetagentCore.refreshSkillUsage(options: fixture.options).snapshot
+        XCTAssertFalse(rebuilt.isParserUpgradeBackfill)
+        XCTAssertEqual(rebuilt.totalInvocations, 2)
+        XCTAssertEqual(rebuilt.scan?.retainedFilesOutsideScan, 1)
+        try FileManager.default.moveItem(at: parked, to: original)
+        let resumed = try MetagentCore.refreshSkillUsage(options: fixture.options)
+        XCTAssertEqual(resumed.snapshot.totalInvocations, 2)
+        XCTAssertEqual(resumed.snapshot.scan?.retainedFilesOutsideScan, 0)
+    }
+
     func testParserUpgradeServesPreviousGenerationUntilAtomicCutover() throws {
         let fixture = try Fixture()
         defer { fixture.remove() }

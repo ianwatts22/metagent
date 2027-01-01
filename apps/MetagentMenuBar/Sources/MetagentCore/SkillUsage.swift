@@ -3316,7 +3316,10 @@ private final class SkillUsageStore {
             try exec(db, """
                 INSERT OR IGNORE INTO \(current)
                 SELECT prior.* FROM \(previous) prior
-                WHERE NOT EXISTS (SELECT 1 FROM skill_usage_sources WHERE path = prior.source_path);
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM skill_usage_sources
+                    WHERE path = prior.source_path AND byte_offset >= file_size AND parser_version != 0
+                );
                 """)
         }
         try exec(db, """

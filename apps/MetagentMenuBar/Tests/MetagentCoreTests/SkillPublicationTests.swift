@@ -220,6 +220,26 @@ final class SkillPublicationTests: XCTestCase {
         XCTAssertEqual(try MetagentCore.reconcileSkillPublications(storePath: fixture.store).blockedRecordIDs.count, 1)
     }
 
+    func testMirrorIgnoresFinderFilesButProtectsOtherExcludedContent() throws {
+        let fixture = try PublicationFixture()
+        defer { fixture.remove() }
+        let source = try fixture.skill(named: "demo")
+        _ = try MetagentCore.enableSkillPublicationForTesting(
+            sourcePath: source.path, skillName: "demo", repositoryPath: fixture.repository.path, storePath: fixture.store
+        )
+        let destination = fixture.publicSkill(named: "demo")
+        try Data().write(to: destination.appendingPathComponent("references/.DS_Store"))
+        let noOp = try MetagentCore.reconcileSkillPublicationsForTesting(storePath: fixture.store)
+        XCTAssertTrue(noOp.blockedRecordIDs.isEmpty)
+        XCTAssertTrue(noOp.mirroredRecordIDs.isEmpty)
+        try Data("New".utf8).write(to: source.appendingPathComponent("note.md"))
+        XCTAssertEqual(try MetagentCore.reconcileSkillPublicationsForTesting(storePath: fixture.store).mirroredRecordIDs.count, 1)
+        let notes = destination.appendingPathComponent(".cache")
+        try Data("Private".utf8).write(to: notes)
+        XCTAssertEqual(try MetagentCore.reconcileSkillPublicationsForTesting(storePath: fixture.store).blockedRecordIDs.count, 1)
+        XCTAssertEqual(try Data(contentsOf: notes), Data("Private".utf8))
+    }
+
     func testReconciliationPreservesExternalDestinationEdits() throws {
         let fixture = try PublicationFixture()
         defer { fixture.remove() }

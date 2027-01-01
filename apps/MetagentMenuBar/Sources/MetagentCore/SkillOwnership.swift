@@ -12,7 +12,7 @@ extension SkillOriginEvidence {
 struct SkillOwnership {
     let root: URL
     let locks: [String: SkillLockEntry]?
-    private let copies: [String: ProjectSkillSyncCollection]?
+    private let copies: [String: ProjectSkillSyncManifest.Entry]?
     private let dotagents: [String: DotagentsSkillEntry]
 
     init(root: URL) {
@@ -29,12 +29,14 @@ struct SkillOwnership {
             dotagentsPathSource($0.source, projectRoot: root, resolvesTo: directory) ? nil : $0
         }
         let signature = recognizedExternalSkillEvidence(name: name, path: directory)
-        let claims = [locks[name] != nil, declaration != nil, signature != nil, copies[name] != nil]
+        let copy = copies[name]
+        let independentInstaller = signature != nil && copy?.matches(directory) != true
+        let claims = [locks[name] != nil, declaration != nil, independentInstaller, copy != nil]
         if claims.filter({ $0 }).count > 1 {
             return .managed("unknown", "conflicting managers")
         }
-        if let signature { return signature }
-        if let collection = copies[name] {
+        if let signature, independentInstaller { return signature }
+        if let collection = copy?.collection {
             return .managed("metagent", "project sync", source: "~/\(collection.relativePath)/\(name)")
         }
         if isSymlink(directory.appendingPathComponent("SKILL.md")) {
