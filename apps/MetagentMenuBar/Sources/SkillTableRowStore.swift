@@ -7,11 +7,11 @@ import SwiftUI
 /// expensive row build when its visible inputs are unchanged.
 struct SkillTableUsageSignature: Sendable, Equatable {
     let summaries: [SkillUsageSummary]
-    let isBackfillComplete: Bool
+    let localCoverageComplete: Bool
 
     init(_ snapshot: SkillUsageSnapshot) {
         summaries = snapshot.summaries
-        isBackfillComplete = snapshot.localCoverageComplete
+        localCoverageComplete = snapshot.localCoverageComplete
     }
 }
 
